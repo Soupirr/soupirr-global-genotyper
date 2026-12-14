@@ -88,9 +88,11 @@ def build_report_html(
     entry_name=None,
     matrix_fig=None,
     tree_figs=None,
+    mutation_tables=None,
     theme=None,
 ):
     tree_figs = tree_figs or {}
+    mutation_tables = mutation_tables or {}
     has_figs = matrix_fig is not None or bool(tree_figs)
 
     p = [
@@ -119,6 +121,21 @@ def build_report_html(
     # --- full analysis details table ---
     p.append("<h2>Full Analysis Details</h2>")
     p.append(_table(export_df))
+
+    # --- mutations ---
+    # Chaque table vient de l'onglet d'analyse, avec la référence qui a servi de
+    # comparaison : le rapport affiche exactement ce qui était à l'écran.
+    if mutation_tables:
+        p.append("<h2>Nucleotide Mutations</h2>")
+        for header, (reference_header, frame) in mutation_tables.items():
+            p.append(f"<h3>{_html.escape(str(header))}</h3>")
+            p.append(
+                "<p class='meta'>Compared with "
+                f"<strong>{_html.escape(str(reference_header))}</strong> &middot; "
+                f"{len(frame)} mutation(s) &middot; positions counted on the "
+                "reference, from 1.</p>"
+            )
+            p.append(_table(frame))
 
     # --- similarity matrix ---
     if matrix_fig is not None:

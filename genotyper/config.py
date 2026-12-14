@@ -153,6 +153,8 @@ _CHART_DARK = {
     "border": "rgba(255,255,255,0.3)",
     "branch": "rgba(150,150,150,0.3)",
     "tip": "#ffffff",
+    # nombres de support des nœuds internes : la couleur du texte, atténuée
+    "support": "rgba(184,212,232,0.55)",
     "query": "#2ECC71",
     "hover_bg": "#0c1a24",
 }
@@ -165,6 +167,7 @@ _CHART_LIGHT = {
     "border": "rgba(26,46,61,0.25)",
     "branch": "rgba(60,80,95,0.45)",
     "tip": "#13222e",
+    "support": "rgba(26,46,61,0.55)",
     "query": "#0f8a5f",
     "hover_bg": "#eef4f9",
 }

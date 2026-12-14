@@ -221,3 +221,39 @@ class TestGeneConfig:
 
     def test_missing_config_is_not_an_error(self, tmp_path):
         assert A.load_gene_config(str(tmp_path)) == {}
+
+
+# --------------------------------------------------------- noms des binaires
+
+
+def test_iqtree_is_found_under_each_distribution_name(monkeypatch):
+    """Arch (AUR iqtree-bin) installe `iqtree3`, Debian `iqtree`, conda
+    `iqtree2` : les trois doivent être reconnus."""
+    from genotyper import analyzer
+
+    for installed in ("iqtree2", "iqtree3", "iqtree"):
+        monkeypatch.setattr(
+            analyzer.shutil,
+            "which",
+            lambda name, _want=installed: f"/usr/bin/{name}" if name == _want else None,
+        )
+        assert analyzer.get_iqtree_cmd() == f"/usr/bin/{installed}"
+
+
+def test_iqtree2_wins_when_several_versions_are_installed(monkeypatch):
+    """La v2 est celle embarquée dans l'archive Windows : à égalité on la
+    préfère, pour que les arbres restent comparables d'une plateforme à l'autre."""
+    from genotyper import analyzer
+
+    monkeypatch.setattr(analyzer.shutil, "which", lambda name: f"/usr/bin/{name}")
+    assert analyzer.get_iqtree_cmd() == "/usr/bin/iqtree2"
+
+
+def test_missing_iqtree_names_the_right_arch_package(monkeypatch):
+    from genotyper import analyzer
+
+    monkeypatch.setattr(analyzer.shutil, "which", lambda name: None)
+    monkeypatch.setattr(analyzer.os.path, "exists", lambda path: False)
+    with pytest.raises(analyzer.ExternalToolError) as err:
+        analyzer.get_iqtree_cmd()
+    assert "iqtree-bin" in str(err.value)

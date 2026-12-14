@@ -7,8 +7,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import statistics
 import subprocess
+import threading
+import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor
 from typing import ClassVar
@@ -25,7 +28,7 @@ DEFAULT_MIN_COVERAGE = 0.8
 # ============================================================================
 # ============================================================================
 
-# Fonctions qui permet d'importer les package FastTree, Mafft et IQ-TREE2 sur Linux peut import ou ils sont
+# Résolution des binaires externes (MAFFT, FastTree, IQ-TREE), où qu'ils soient installés
 
 
 # Levée quand un outil externe est introuvable ou qu'il a échoué.
@@ -48,7 +51,7 @@ _INSTALL_HINT = {
     ),
     "IQ-TREE": (
         "conda install -c bioconda iqtree  |  Debian/Ubuntu: sudo apt install iqtree"
-        "  |  Arch: yay -S iq-tree"
+        "  |  Arch: yay -S iqtree-bin"
     ),
 }
 
@@ -83,9 +86,15 @@ def get_fasttree_cmd():
 
 
 def get_iqtree_cmd():
+    # Le binaire porte un nom différent selon la distribution : iqtree2 (conda),
+    # iqtree3 (AUR iqtree-bin, qui ne livre plus que la v3), iqtree (Debian,
+    # Ubuntu, en 2.x). La v3 accepte les mêmes options et exprime aussi son
+    # bootstrap en 0-100. iqtree2 reste cherché en premier : c'est la version
+    # embarquée dans l'archive Windows, donc les arbres restent comparables
+    # d'une plateforme à l'autre quand les deux sont installés.
     return _resolve_tool(
         "IQ-TREE",
-        ["iqtree2", "iqtree"],
+        ["iqtree2", "iqtree3", "iqtree"],
         _bundled("iqtree-2.4.0-Windows", "bin", "iqtree2.exe"),
     )
 
@@ -101,26 +110,160 @@ def missing_tools() -> list[str]:
     return missing
 
 
+# Garde-fou contre les outils qui ne rendent jamais la main. Cas réel : IQ-TREE
+# 3.1.4 (paquet AUR iqtree-bin) plante dans la libc du système sur certaines
+# machines puis tourne en boucle à 100 % sans plus rien écrire ; l'arbre restait
+# "en cours" indéfiniment. Volontairement, AUCUNE durée maximale : un gros arbre
+# peut prendre des heures. On n'arrête qu'un outil qui ne donne plus aucun signe
+# de vie (rien sur stdout/stderr, aucun fichier modifié dans son dossier de
+# travail) pendant ce délai ; MAFFT, FastTree et IQ-TREE signalent leur
+# progression bien plus souvent. Réglable par SGG_TOOL_STALL_MINUTES (0 = jamais).
+DEFAULT_STALL_MINUTES = 10
+_POLL_SECONDS = 1.0
+
+
+def stall_limit_seconds() -> float | None:
+    raw = os.environ.get("SGG_TOOL_STALL_MINUTES", "").strip()
+    try:
+        minutes = float(raw) if raw else DEFAULT_STALL_MINUTES
+    except ValueError:
+        minutes = DEFAULT_STALL_MINUTES
+    return minutes * 60 if minutes > 0 else None
+
+
+def _folder_state(path):
+    """Nom, taille et date de chaque fichier : change dès que l'outil y écrit
+    (journal et points de reprise d'IQ-TREE, alignement de MAFFT...)."""
+    if not path:
+        return None
+    try:
+        with os.scandir(path) as entries:
+            return frozenset(
+                (e.name, e.stat().st_size, e.stat().st_mtime_ns)
+                for e in entries
+                if e.is_file()
+            )
+    except OSError:
+        return None
+
+
+def _kill_tool(proc):
+    """Arrête l'outil ET les processus qu'il a lancés : MAFFT est un script qui
+    enchaîne plusieurs programmes, tuer le seul script les laissait tourner."""
+    if platform.system() == "Windows":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    else:
+        try:
+            table = subprocess.run(
+                ["ps", "-A", "-o", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+        except OSError:
+            table = ""
+        children = {}
+        for line in table.splitlines():
+            pid, _, ppid = line.strip().partition(" ")
+            if pid.isdigit() and ppid.strip().isdigit():
+                children.setdefault(int(ppid), []).append(int(pid))
+        # le parent d'abord, pour qu'il ne relance rien, puis ses descendants
+        todo, family = [proc.pid], []
+        while todo:
+            pid = todo.pop()
+            family.append(pid)
+            todo.extend(children.get(pid, []))
+        for pid in family:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        proc.kill()
+        proc.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _text(blocks) -> str:
+    return b"".join(blocks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
 # Lance un outil externe et lève une erreur lisible s'il échoue.
 # Avant : check=False, stderr jamais lu, code retour jamais testé -> un échec de MAFFT
 # donnait un alignement vide et un message qui envoyait dans la mauvaise direction.
-def _run_tool(label: str, cmd: list, stdout=None) -> subprocess.CompletedProcess:
+def _run_tool(
+    label: str, cmd: list, stdout=None, watch_dir=None, stall_seconds=None
+) -> subprocess.CompletedProcess:
     win_flags = (
         {"creationflags": subprocess.CREATE_NO_WINDOW}
         if platform.system() == "Windows"
         else {}
     )
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             stdout=stdout if stdout is not None else subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            check=False,
             **win_flags,
         )
     except OSError as exc:  # binaire illisible, droits, etc.
         raise ExternalToolError(f"{label} could not be started: {exc}") from exc
+
+    # Sorties lues au fil de l'eau : chaque bloc reçu est un signe de vie.
+    received = {"out": [], "err": []}
+    last_sign = [time.monotonic()]
+
+    def pump(stream, sink):
+        for block in iter(lambda: stream.read1(65536), b""):
+            sink.append(block)
+            last_sign[0] = time.monotonic()
+
+    readers = [
+        threading.Thread(target=pump, args=(stream, received[key]), daemon=True)
+        for key, stream in (("err", proc.stderr), ("out", proc.stdout))
+        if stream is not None
+    ]
+    for reader in readers:
+        reader.start()
+
+    limit = stall_limit_seconds() if stall_seconds is None else stall_seconds
+    folder = _folder_state(watch_dir)
+    while True:
+        try:
+            proc.wait(timeout=_POLL_SECONDS)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        current = _folder_state(watch_dir)
+        if current != folder:
+            folder = current
+            last_sign[0] = time.monotonic()
+        if limit and time.monotonic() - last_sign[0] > limit:
+            _kill_tool(proc)
+            for reader in readers:
+                reader.join(timeout=5)
+            said = (_text(received["err"]) + "\n" + _text(received["out"])).split("\n")
+            said = [ln.strip() for ln in said if ln.strip()]
+            last = f" Last message: {said[-1][:200]}." if said else ""
+            raise ExternalToolError(
+                f"{label} stopped responding: nothing new for {limit / 60:g} min, "
+                f"so it was stopped.{last} Long runs are not affected as long as "
+                "the tool keeps reporting progress (limit: SGG_TOOL_STALL_MINUTES)."
+            )
+    for reader in readers:
+        reader.join(timeout=5)
+    completed = subprocess.CompletedProcess(
+        cmd,
+        proc.returncode,
+        _text(received["out"]) if proc.stdout is not None else None,
+        _text(received["err"]),
+    )
 
     if completed.returncode != 0:
         lines = [
@@ -836,7 +979,11 @@ def _check_rootable(tree, label: str) -> None:
 
 
 def build_tree_fasttree(aln_file):
-    result = _run_tool("FastTree", [get_fasttree_cmd(), "-nt", "-gtr", aln_file])
+    result = _run_tool(
+        "FastTree",
+        [get_fasttree_cmd(), "-nt", "-gtr", aln_file],
+        watch_dir=os.path.dirname(aln_file),
+    )
     newick_str = result.stdout
     if not newick_str or not newick_str.strip():
         raise ExternalToolError(
@@ -851,7 +998,7 @@ def build_tree_fasttree(aln_file):
     return tree
 
 
-# fonction de construction de l'arbre avec IQ-TREE2 (ModelFinder + ultrafast bootstrap)
+# fonction de construction de l'arbre avec IQ-TREE (ModelFinder + ultrafast bootstrap)
 # même principe que pour fasttree
 def build_tree_iqtree2(aln_file):
     _run_tool(
@@ -868,6 +1015,7 @@ def build_tree_iqtree2(aln_file):
             "AUTO",
             "-redo",
         ],
+        watch_dir=os.path.dirname(aln_file),
     )
     treefile = aln_file + ".treefile"
     if not os.path.exists(treefile):
@@ -878,7 +1026,8 @@ def build_tree_iqtree2(aln_file):
     tree = Phylo.read(treefile, "newick")
     _check_rootable(tree, "IQ-TREE")
     tree.root_at_midpoint()  # même raison que pour FastTree
-    # IQ-TREE2 exprime le bootstrap ultrafast en 0-100, FastTree en 0-1 (voir tree_to_plotly) - on normalise ici
+    # IQ-TREE exprime le bootstrap ultrafast en 0-100 (v2 comme v3), FastTree son
+    # support local en 0-1 (voir tree_to_plotly) - on normalise ici
     for clade in tree.find_clades():
         if clade.confidence is not None:
             clade.confidence = clade.confidence / 100
@@ -889,13 +1038,215 @@ def build_tree_iqtree2(aln_file):
 def align_sequences_mafft(input_fasta_path, output_fasta_path):
     with open(output_fasta_path, "w", encoding="utf-8") as out:
         _run_tool(
-            "MAFFT", [get_mafft_cmd(), "--localpair", input_fasta_path], stdout=out
+            "MAFFT",
+            [get_mafft_cmd(), "--localpair", input_fasta_path],
+            stdout=out,
+            watch_dir=os.path.dirname(output_fasta_path),
         )
     if os.path.getsize(output_fasta_path) == 0:
         raise ExternalToolError(
             "MAFFT produced an empty alignment — check that the input sequences "
             "are not empty."
         )
+
+
+# ============================================================================
+# Mutations nucléotidiques, position par position
+# ============================================================================
+
+# Bases non ambiguës : tout le reste (N, R, Y...) n'est pas une mutation mais une
+# incertitude de séquençage. Ces positions sont comptées à part, jamais
+# rapportées comme des substitutions.
+_UNAMBIGUOUS = frozenset("ACGT")
+_PURINES = frozenset("AG")
+
+
+def _substitution_kind(ref_base: str, query_base: str) -> str:
+    """Transition (A<->G, C<->T) ou transversion."""
+    same_group = (ref_base in _PURINES) == (query_base in _PURINES)
+    return "Transition" if same_group else "Transversion"
+
+
+def _codon_change(ref_codon: str, query_codon: str) -> tuple[str | None, str]:
+    """Acides aminés avant/après et effet sur la protéine."""
+    if len(ref_codon) < 3 or len(query_codon) < 3:
+        return None, "Incomplete codon"
+    ref_aa = CleavageSiteAnalyzer.translate_to_protein(ref_codon)
+    query_aa = CleavageSiteAnalyzer.translate_to_protein(query_codon)
+    if "X" in (ref_aa, query_aa):
+        return None, "Ambiguous codon"
+    change = f"{ref_aa}>{query_aa}"
+    if ref_aa == query_aa:
+        return change, "Synonymous"
+    if query_aa == "*":
+        return change, "Nonsense (stop gained)"
+    if ref_aa == "*":
+        return change, "Stop lost"
+    return change, "Missense"
+
+
+def find_mutations(
+    query_sequence: str,
+    reference_sequence: str,
+    frame_offset: int = 0,
+    cleavage_start: int | None = None,
+) -> dict:
+    """Compare la requête à UNE référence et liste ce qui diffère.
+
+    L'alignement est celui qui sert déjà au score "pairwise" (glocal, gaps
+    terminaux gratuits) : les mutations rapportées sont donc cohérentes avec le
+    pourcentage d'identité affiché ailleurs. Les positions sont comptées sur la
+    RÉFÉRENCE, à partir de 1.
+
+    Ce que la requête ne couvre pas (gaps terminaux) n'est pas une délétion :
+    une séquence partielle produirait sinon des centaines de fausses mutations.
+    Seule la région couverte est examinée, et ses bornes sont rapportées.
+
+    Insertions et délétions internes sont regroupées par bloc : une délétion de
+    6 nt est un événement, pas six.
+    """
+    query_sequence = (query_sequence or "").upper()
+    reference_sequence = (reference_sequence or "").upper()
+    empty = {
+        "mutations": [],
+        "covered_start": 0,
+        "covered_end": 0,
+        "covered_length": 0,
+        "ambiguous_positions": 0,
+        "identity": None,
+        "reference_length": len(reference_sequence),
+    }
+    if not query_sequence or not reference_sequence:
+        return empty
+
+    alignment = SequenceSimilarity._get_aligner().align(
+        query_sequence, reference_sequence
+    )[0]
+    aligned_query, aligned_reference = str(alignment[0]), str(alignment[1])
+
+    # Région réellement couverte : on écarte les gaps TERMINAUX de la requête.
+    first = len(aligned_query) - len(aligned_query.lstrip("-"))
+    last = len(aligned_query.rstrip("-"))
+    if first >= last:
+        return empty
+
+    # position sur la référence (0-based) -> colonne de l'alignement, pour
+    # retrouver le codon de la requête sans reparcourir tout l'alignement.
+    column_of = []
+    for column, ref_base in enumerate(aligned_reference):
+        if ref_base != "-":
+            column_of.append(column)
+
+    def query_codon_at(start: int) -> str:
+        bases = []
+        for position in range(start, start + 3):
+            if position >= len(column_of):
+                break
+            column = column_of[position]
+            if first <= column < last:
+                bases.append(aligned_query[column])
+        return "".join(bases)
+
+    cleavage_end = (
+        None
+        if cleavage_start is None
+        else cleavage_start + CleavageSiteAnalyzer.CLEAVAGE_LENGTH
+    )
+
+    def in_cleavage(position_0based: int) -> bool:
+        return (
+            cleavage_end is not None
+            and cleavage_start <= position_0based < cleavage_end
+        )
+
+    ref_position = len(aligned_reference[:first].replace("-", ""))
+    covered_start = ref_position
+    mutations: list[dict] = []
+    ambiguous = matches = compared = 0
+    pending: dict | None = None  # bloc d'indel en cours
+
+    def close_block():
+        nonlocal pending
+        if pending is None:
+            return
+        length = len(
+            pending["query"] if pending["reference"] == "" else pending["reference"]
+        )
+        pending["effect"] = (
+            "In-frame" if length % 3 == 0 else "Frameshift (not a multiple of 3)"
+        )
+        pending["kind"] = f"{pending['kind']} ({length} nt)"
+        pending["reference"] = pending["reference"] or "-"
+        pending["query"] = pending["query"] or "-"
+        mutations.append(pending)
+        pending = None
+
+    for column in range(first, last):
+        ref_base = aligned_reference[column]
+        query_base = aligned_query[column]
+
+        if ref_base == "-" or query_base == "-":
+            kind = "Insertion" if ref_base == "-" else "Deletion"
+            if pending is not None and pending["kind"] == kind:
+                pending["reference"] += ref_base.replace("-", "")
+                pending["query"] += query_base.replace("-", "")
+            else:
+                close_block()
+                pending = {
+                    # une insertion se situe APRÈS la position de référence
+                    "position": ref_position + 1 if ref_base != "-" else ref_position,
+                    "reference": ref_base.replace("-", ""),
+                    "query": query_base.replace("-", ""),
+                    "kind": kind,
+                    "change": "",
+                    "codon": None,
+                    "amino_acid": None,
+                    "effect": "",
+                    "in_cleavage_region": in_cleavage(ref_position),
+                }
+        else:
+            close_block()
+            compared += 1
+            if ref_base not in _UNAMBIGUOUS or query_base not in _UNAMBIGUOUS:
+                ambiguous += 1
+            elif ref_base == query_base:
+                matches += 1
+            else:
+                codon_number = amino_acid = effect = None
+                if ref_position >= frame_offset:
+                    codon_index = (ref_position - frame_offset) // 3
+                    codon_number = codon_index + 1
+                    start = frame_offset + codon_index * 3
+                    amino_acid, effect = _codon_change(
+                        reference_sequence[start : start + 3], query_codon_at(start)
+                    )
+                mutations.append(
+                    {
+                        "position": ref_position + 1,
+                        "reference": ref_base,
+                        "query": query_base,
+                        "kind": "Substitution",
+                        "change": _substitution_kind(ref_base, query_base),
+                        "codon": codon_number,
+                        "amino_acid": amino_acid,
+                        "effect": effect or "",
+                        "in_cleavage_region": in_cleavage(ref_position),
+                    }
+                )
+
+        if ref_base != "-":
+            ref_position += 1
+    close_block()
+
+    return {
+        "mutations": mutations,
+        "covered_start": covered_start + 1,
+        "covered_end": ref_position,
+        "covered_length": ref_position - covered_start,
+        "ambiguous_positions": ambiguous,
+        "identity": round(matches / compared * 100, 2) if compared else None,
+        "reference_length": len(reference_sequence),
+    }
 
 
 # trouve les voisins les plus proche de notre input (par default: 20)

@@ -12,6 +12,7 @@ import streamlit as st
 from genotyper.analyzer import (
     FASTAParser,
     analyze_sequence,
+    find_mutations,
     score_all,
     unpack_top_match,
 )
@@ -190,6 +191,170 @@ def display_reading_frame(cleavage: dict) -> None:
         )
     else:
         st.info(f"**{pathogenicity.capitalize()}**")
+
+
+# ============================================================================
+# Mutations nucléotidiques
+# ============================================================================
+
+MUTATION_COLUMNS = {
+    "position": "Position",
+    "reference": "Reference",
+    "query": "Query",
+    "kind": "Type",
+    "change": "Substitution",
+    "codon": "Codon",
+    "amino_acid": "Amino acid",
+    "effect": "Effect",
+    "in_cleavage_region": "Cleavage site",
+}
+
+
+# Un même couple (séquence, référence) est recalculé à chaque interaction avec
+# un widget : 0,2 s à chaque clic sur un filtre. Le cache l'évite, et la
+# fonction appelée ne connaît pas Streamlit.
+@st.cache_data(show_spinner=False, max_entries=32)
+def _mutations(query_sequence, reference_sequence, frame_offset, cleavage_start):
+    return find_mutations(
+        query_sequence,
+        reference_sequence,
+        frame_offset=frame_offset,
+        cleavage_start=cleavage_start,
+    )
+
+
+def mutations_dataframe(mutations: list[dict]) -> pd.DataFrame:
+    frame = pd.DataFrame(mutations, columns=list(MUTATION_COLUMNS))
+    frame["in_cleavage_region"] = frame["in_cleavage_region"].map(
+        lambda flag: "Yes" if flag else ""
+    )
+    return frame.rename(columns=MUTATION_COLUMNS)
+
+
+def display_mutations(result, query_sequence, references, config, key_prefix) -> None:
+    """Mutations de la séquence analysée par rapport à UNE référence.
+
+    Par défaut sa meilleure correspondance : c'est la comparaison qui a un sens
+    sans rien configurer, et le reste (autre référence, cadre de lecture,
+    filtres) est replié pour ne pas encombrer."""
+    st.subheader("Nucleotide Mutations")
+
+    matches = result.get("genotype_matches") or []
+    if not matches or not references:
+        st.info("No reference to compare with.")
+        return
+
+    best_header = unpack_top_match(matches[0])["best_header"]
+    headers = list(references)
+    with st.expander("Options"):
+        reference_header = st.selectbox(
+            "Compare with",
+            headers,
+            index=headers.index(best_header) if best_header in headers else 0,
+            key=f"{key_prefix}_ref",
+            help="Any reference of this dataset. Default: the best match.",
+        )
+        frame_offset = (
+            st.radio(
+                "Reading frame",
+                [1, 2, 3],
+                horizontal=True,
+                key=f"{key_prefix}_frame",
+                help="Where the first codon of the reference starts. Only affects "
+                "the codon, amino acid and effect columns.",
+            )
+            - 1
+        )
+        only_coding = st.checkbox(
+            "Protein-changing only",
+            value=False,
+            key=f"{key_prefix}_coding",
+            help="Hide synonymous substitutions.",
+        )
+        cleavage_only = False
+        if config.get("cleavage_start") is not None:
+            cleavage_only = st.checkbox(
+                "Cleavage site only",
+                value=False,
+                key=f"{key_prefix}_cleavage",
+            )
+
+    with st.spinner("Comparing with the reference..."):
+        report = _mutations(
+            query_sequence,
+            references[reference_header],
+            frame_offset,
+            config.get("cleavage_start"),
+        )
+
+    mutations = report["mutations"]
+    substitutions = [m for m in mutations if m["kind"] == "Substitution"]
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Mutations", len(mutations))
+    with col2:
+        st.metric("Substitutions", len(substitutions))
+    with col3:
+        st.metric("Insertions / deletions", len(mutations) - len(substitutions))
+    with col4:
+        st.metric(
+            "Identity",
+            "-" if report["identity"] is None else f"{report['identity']}%",
+        )
+
+    if report["covered_length"] < report["reference_length"]:
+        st.warning(
+            f"The query only covers positions {report['covered_start']}-"
+            f"{report['covered_end']} of the reference "
+            f"({report['reference_length']} bp). What it does not cover is not "
+            "reported as a deletion."
+        )
+
+    shown = mutations
+    if only_coding:
+        shown = [m for m in shown if m["effect"] not in ("Synonymous", "")]
+    if cleavage_only:
+        shown = [m for m in shown if m["in_cleavage_region"]]
+
+    if not mutations:
+        st.success("No difference with this reference over the covered region.")
+        return
+    if not shown:
+        st.info("No mutation left with these filters.")
+    else:
+        # Les compteurs ci-dessus décrivent la comparaison entière : sans cette
+        # ligne, un tableau filtré semblait les contredire.
+        if len(shown) < len(mutations):
+            st.caption(f"Showing {len(shown)} of {len(mutations)} mutations.")
+        # Hauteur laissée à Streamlit ("auto") : le tableau fait la taille de son
+        # contenu, jusqu'à dix lignes, puis défile. Une hauteur fixe donnait un
+        # grand cadre vide quand il n'y avait qu'une mutation.
+        st.dataframe(mutations_dataframe(shown), width="stretch", hide_index=True)
+
+    st.caption(
+        f"Positions are counted on the reference **{reference_header}**, from 1. "
+        "Identity is measured over compared positions only, so insertions and "
+        "deletions are excluded from it"
+        + (
+            f" — {report['ambiguous_positions']} ambiguous position(s) (N, R, Y…) "
+            "are excluded too."
+            if report["ambiguous_positions"]
+            else "."
+        )
+    )
+
+    full = mutations_dataframe(mutations)
+    st.download_button(
+        "Download mutations (CSV)",
+        data=full.to_csv(index=False).encode("utf-8"),
+        file_name=timestamped(f"mutations_{result['input_header']}", "csv"),
+        mime="text/csv",
+        key=f"{key_prefix}_csv",
+    )
+    # repris tel quel par le rapport HTML, comme les figures de l'arbre
+    st.session_state.setdefault("report_mutation_tables", {})[
+        result["input_header"]
+    ] = (reference_header, full)
 
 
 def display_reading_frames(result: dict) -> None:
@@ -410,6 +575,7 @@ def render(path, config=None):
                     "report_html",
                     "report_matrix_fig",
                     "report_export_df",
+                    "report_mutation_tables",
                 ]:
                     st.session_state.pop(k, None)
                 for gene in gene_names:
@@ -543,6 +709,7 @@ def render(path, config=None):
                     "report_html",
                     "report_matrix_fig",
                     "report_export_df",
+                    "report_mutation_tables",
                 ]:
                     st.session_state.pop(k, None)
 
@@ -592,6 +759,7 @@ def render(path, config=None):
                     "report_html",
                     "report_matrix_fig",
                     "report_export_df",
+                    "report_mutation_tables",
                 ]:
                     st.session_state.pop(k, None)
 
@@ -753,6 +921,18 @@ def render(path, config=None):
                     st.info("No pathogenicity configuration for this gene.")
                 else:
                     display_reading_frames(result)
+
+                st.divider()
+                gene_sequences = st.session_state.get("multi_gene_sequences", {}).get(
+                    gene, {}
+                )
+                display_mutations(
+                    result,
+                    gene_sequences.get(result["input_header"], ""),
+                    references.get(gene, {}),
+                    pathogenicity_config.get("genes", {}).get(gene, {}),
+                    key_prefix=f"mut_multi_{gene}_{selected_idx}",
+                )
 
         if show_matrix and "multi_gene_sequences" in st.session_state:
             multi_gene_sequences = st.session_state["multi_gene_sequences"]
@@ -917,6 +1097,15 @@ def render(path, config=None):
                 "interpreted as indicative only. Results must be validated by biological assays "
                 "before any clinical or regulatory conclusion."
             )
+
+        st.divider()
+        display_mutations(
+            results,
+            all_sequences[results["input_header"]],
+            references,
+            config or {},
+            key_prefix=f"mut_mono_{selected_idx}",
+        )
 
         # Matrice de similitude
         if len(all_sequences) > 1 and show_matrix:
