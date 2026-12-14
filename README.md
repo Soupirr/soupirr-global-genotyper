@@ -35,16 +35,12 @@ For more information on how to use the app and how to add new entries, see the [
 
 ### Requirements
 
-**Python 3.10 or later** (the code uses `X | None` annotations evaluated at
-runtime, which fail on 3.9). Install the external tools — they are only needed
+**Python 3.10 or later**. Install the external tools — they are only needed
 for the phylogenetic trees, the rest of the application works without them:
 
 ```bash
 # Debian / Ubuntu
 sudo apt install python3 python3-pip mafft fasttree iqtree
-
-# Arch (AUR: none of the three is in the official repositories)
-yay -S mafft fasttree iqtree-bin
 
 # any system, with conda
 conda install -c bioconda mafft fasttree iqtree
