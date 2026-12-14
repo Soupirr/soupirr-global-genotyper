@@ -35,12 +35,16 @@ For more information on how to use the app and how to add new entries, see the [
 
 ### Requirements
 
-**Python 3.10 or later**. Install the external tools — they are only needed
+**Python 3.10 or later** (the code uses `X | None` annotations evaluated at
+runtime, which fail on 3.9). Install the external tools — they are only needed
 for the phylogenetic trees, the rest of the application works without them:
 
 ```bash
 # Debian / Ubuntu
 sudo apt install python3 python3-pip mafft fasttree iqtree
+
+# Arch (AUR: none of the three is in the official repositories)
+yay -S mafft fasttree iqtree-bin
 
 # any system, with conda
 conda install -c bioconda mafft fasttree iqtree
@@ -96,20 +100,112 @@ https://doi.org/10.1016/j.meegid.2019.103917
 
 ## Gallery
 
-<br><br>
+Screenshots of the bundled **Newcastle Disease Virus - F gene** entry (2,745 references).
+The three queries are reference sequences mutated by 1.5-3 %, so the scores, motifs and
+mutation counts below are real output.
 
-<img width="700" alt="figtree_example" src="https://github.com/user-attachments/assets/e4b8cc8f-7cb3-46f6-829b-4beeada857a3" />
+### Analyze sequences
 
-<br><br>
+Each query is scored against every reference. The best genotype is reported with its average
+and best match score, and with the number of references it was called on.
 
-<img width="900" alt="Capture d&#39;écran 2026-06-25 101409" src="https://github.com/user-attachments/assets/1f65e62d-9504-4cb6-b958-0e0da67cc254" />
-
-<br><br>
-
-<img width="900" alt="Capture d&#39;écran 2026-06-25 101518" src="https://github.com/user-attachments/assets/2fca2686-8dfc-4afd-804c-959a5308477f" />
-
-<br><br>
-
-<img width="900" alt="Capture d&#39;écran 2026-06-19 150757" src="https://github.com/user-attachments/assets/b7a9c792-5714-4ee4-bb68-3660d6255980" />
+<img width="900" alt="Genotype identification" src="docs/screenshots/analyze-genotype.png" />
 
 <br><br>
+
+The cleavage region is translated and matched against the entry's motif table - this is what
+the virulent / avirulent call is based on, and it is reported for all three reading frames.
+
+<img width="900" alt="Pathogenicity analysis" src="docs/screenshots/analyze-pathogenicity.png" />
+
+<br><br>
+
+Every difference from the chosen reference is listed: transition or transversion, codon,
+amino-acid change, and whether it falls inside the cleavage site. Exportable as CSV.
+
+<img width="900" alt="Nucleotide mutation table" src="docs/screenshots/analyze-mutations.png" />
+
+<details>
+<summary><b>Also in this tab:</b> input form, similarity matrix, summary table</summary>
+
+<br>
+
+Paste a FASTA or upload a file, choose the similarity method and how many top matches to show.
+
+<img width="900" alt="Input and configuration" src="docs/screenshots/analyze-input.png" />
+
+<br><br>
+
+When several sequences are submitted at once, they are also compared to each other.
+
+<img width="700" alt="Similarity matrix between the input sequences" src="docs/screenshots/analyze-matrix.png" />
+
+<br><br>
+
+One row per query: genotype, coverage, assignment status, pathogenicity and cleavage motif.
+
+<img width="900" alt="Summary table of all analysed sequences" src="docs/screenshots/analyze-summary.png" />
+
+</details>
+
+<br>
+
+### Phylogenetic trees
+
+MAFFT aligns the queries with their closest references, FastTree or IQ-TREE builds the tree.
+Queries are coloured, and the path from each one to its nearest reference can be highlighted.
+
+<img width="900" alt="Combined phylogenetic tree with the queries highlighted" src="docs/screenshots/tree-combined.png" />
+
+<br>
+
+### Database statistics
+
+What the reference dataset actually contains, before trusting anything it says.
+
+<img width="900" alt="Database statistics overview" src="docs/screenshots/stats-overview.png" />
+
+<details>
+<summary><b>Also in this tab:</b> years, hosts, countries, coverage health, pathogenicity</summary>
+
+<br>
+
+<img width="900" alt="Sequences by year, host distribution and top countries" src="docs/screenshots/stats-year-host-country.png" />
+
+<br><br>
+
+Genotypes with too few references to be called reliably are listed explicitly.
+
+<img width="900" alt="Database coverage health" src="docs/screenshots/stats-coverage.png" />
+
+<br><br>
+
+Virulent / avirulent balance per genotype, and the distribution of cleavage motifs.
+
+<img width="900" alt="Pathogenicity across genotypes and motif distribution" src="docs/screenshots/stats-pathogenicity.png" />
+
+</details>
+
+<br>
+
+### Global distribution map
+
+Heatmap of the selected genotypes, built from the country and region fields of the reference headers.
+
+<img width="900" alt="Global distribution map" src="docs/screenshots/map-world.png" />
+
+<details>
+<summary><b>Also in this tab:</b> distribution report, breakdown by continent</summary>
+
+<br>
+
+<img width="900" alt="Genotype distribution report" src="docs/screenshots/map-report.png" />
+
+<br><br>
+
+<img width="900" alt="Genotype distribution by continent" src="docs/screenshots/map-continent.png" />
+
+</details>
+
+<br>
+
