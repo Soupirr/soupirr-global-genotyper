@@ -8,13 +8,14 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from genotyper.analyzer import CleavageSiteAnalyzer
-from genotyper.config import PALETTE, PATHO_PALETTE
+from genotyper.config import PALETTE, PATHO_PALETTE, chart_theme
 from genotyper.tabs import analyze_tab, map_tab
 
 # ============================================================================
 
 
 def render(path, entry_config=None):
+    _COLORS = chart_theme()
     st.write("")
 
     if "data_loaded" not in st.session_state:
@@ -37,10 +38,26 @@ def render(path, entry_config=None):
         tab_labels.append("Pathogenicity Documentation")
 
         # Détection multi/mono avant l'ouverture des tabs
-    db_references, _db_files_count, db_total_count, _ = analyze_tab.load_all_references(
-        path
-    )
+    (
+        db_references,
+        _db_files_count,
+        db_total_count,
+        load_errors,
+    ) = analyze_tab.load_all_references(path)
     is_multi = bool(entry_config and entry_config.get("multi", False))
+
+    # Garde-fou base vide : cet onglet est rendu AVANT l'onglet d'analyse, donc sans lui
+    # l'utilisateur voyait une traceback (division par zéro, next() sur un dict vide)
+    # au lieu du message d'erreur prévu.
+    if not db_references or db_total_count == 0:
+        st.error("Error: could not load any reference sequences for this entry.")
+        for err in load_errors:
+            st.warning(f"⚠ {err}")
+        st.info(
+            "Check that the entry folder contains at least one FASTA file "
+            "(.fas, .fasta, .fa), or a sub-folder per gene in multi-gene mode."
+        )
+        return
 
     # Métriques globales avant le graphe et la sélection de gène
     if is_multi:
@@ -120,7 +137,7 @@ def render(path, entry_config=None):
             margin={"l": 0, "r": 0, "t": 0, "b": 0},
             plot_bgcolor="rgba(0,0,0,0)",
             paper_bgcolor="rgba(0,0,0,0)",
-            font={"color": "white"},
+            font={"color": _COLORS["text"]},
             xaxis={"type": "category", "tickangle": -45},
             legend={"orientation": "h", "y": 1.1, "x": 0},
         )
@@ -129,23 +146,35 @@ def render(path, entry_config=None):
 
         # Sélection du gène APRÈS le graphe global
         gene_names = list(db_references.keys())
-        selected_gene = st.segmented_control("Gene", gene_names, default=gene_names[0])
+        selected_gene = st.segmented_control(
+            "Gene", gene_names, default=gene_names[0], key="stats_gene"
+        )
         if selected_gene not in gene_names:
             selected_gene = gene_names[0]
         flat_refs = db_references[selected_gene]
         gene_path = os.path.join(path, selected_gene)
         gene_cfg = (entry_config.get("genes", {}) or {}).get(selected_gene, {})
         db_total_count = len(flat_refs)
+        # Le CSV de pathogénicité est propre à CHAQUE gène : il était écrit et lu à la
+        # racine de l'entrée, donc les chiffres d'un gène s'affichaient pour un autre.
+        patho_basename = selected_gene
     else:
         flat_refs = db_references
         gene_path = path
         gene_cfg = entry_config or {}
+        patho_basename = entry_name
+
+    # En multi-gène, db_total_count est recalculé par gène : un dossier de gène vide
+    # redonnait une division par zéro plus bas.
+    if not flat_refs:
+        st.error("Error: this gene folder contains no reference sequence.")
+        return
 
     tabs = st.tabs(tab_labels)
     stat_tab, map_subtab = tabs[0], tabs[1]
 
     if has_patho_md:
-        with tabs[2], open(patho_md_path, "r", encoding="utf-8") as p:
+        with tabs[2], open(patho_md_path, encoding="utf-8") as p:
             st.markdown(p.read())
 
     with map_subtab:
@@ -163,7 +192,7 @@ def render(path, entry_config=None):
         col_m1, col_m2, col_m3 = st.columns(3)
         col_m1.metric("Total Sequences", f"{db_total_count:,}")
         col_m2.metric("Total Base Pairs", f"{total_bp:,}bp")
-        col_m3.metric("Average Sequence Lenght", f"{(total_bp / db_total_count):.1f}bp")
+        col_m3.metric("Average Sequence Length", f"{(total_bp / db_total_count):.1f}bp")
         st.divider()
 
         # ── Comptage des sous-génotypes pour le gène sélectionné ──
@@ -196,7 +225,7 @@ def render(path, entry_config=None):
                 year_counts[year] = year_counts.get(year, 0) + 1
 
         # Pour ajouter un hôte rajouter une ligne raw_host,normalized_host  dans le CSV
-        patho_csv_path = os.path.join(path, f"{entry_name}_pathogenicity.csv")
+        patho_csv_path = os.path.join(gene_path, f"{patho_basename}_pathogenicity.csv")
         df_patho = (
             pd.read_csv(patho_csv_path) if os.path.exists(patho_csv_path) else None
         )
@@ -253,7 +282,7 @@ def render(path, entry_config=None):
             margin={"l": 0, "r": 0, "t": 0, "b": 0},
             plot_bgcolor="rgba(0,0,0,0)",
             paper_bgcolor="rgba(0,0,0,0)",
-            font={"color": "white"},
+            font={"color": _COLORS["text"]},
             xaxis={"type": "category", "tickangle": -45},
         )
         st.plotly_chart(fig_bar, width="stretch")
@@ -269,7 +298,8 @@ def render(path, entry_config=None):
                     for y, c in year_counts.items()
                     if y.isdigit() and len(y) == 4
                 ]
-            ),  # code assez restrictif qui ne prend que un nombre si le header finis par 4 nombres (c'est la galère)
+            ),  # on ne garde que les années sur 4 chiffres : le dernier champ
+            # des en-têtes contient parfois une date partielle ou vide
             columns=["Year", "Sequences"],
         )
         fig_year = go.Figure(
@@ -288,7 +318,7 @@ def render(path, entry_config=None):
             margin={"l": 0, "r": 0, "t": 0, "b": 0},
             plot_bgcolor="rgba(0,0,0,0)",
             paper_bgcolor="rgba(0,0,0,0)",
-            font={"color": "white"},
+            font={"color": _COLORS["text"]},
             xaxis={"dtick": 2},
         )
         st.plotly_chart(fig_year, width="stretch")
@@ -326,7 +356,7 @@ def render(path, entry_config=None):
                     marker={"colors": pie_colors},
                     textinfo="label+percent",
                     textposition="inside",
-                    textfont={"color": "white"},
+                    textfont={"color": _COLORS["text"]},
                 )
             )
             fig_host.update_layout(
@@ -334,7 +364,7 @@ def render(path, entry_config=None):
                 margin={"l": 0, "r": 0, "t": 30, "b": 0},
                 plot_bgcolor="rgba(0,0,0,0)",
                 paper_bgcolor="rgba(0,0,0,0)",
-                font={"color": "white"},
+                font={"color": _COLORS["text"]},
                 showlegend=False,
             )
             st.plotly_chart(fig_host, width="stretch")
@@ -366,7 +396,7 @@ def render(path, entry_config=None):
                 margin={"l": 0, "r": 30, "t": 30, "b": 0},
                 plot_bgcolor="rgba(0,0,0,0)",
                 paper_bgcolor="rgba(0,0,0,0)",
-                font={"color": "white"},
+                font={"color": _COLORS["text"]},
                 yaxis={"autorange": "reversed"},
             )
             st.plotly_chart(fig_country, width="stretch")
@@ -478,7 +508,7 @@ def render(path, entry_config=None):
                 plot_bgcolor="rgba(0,0,0,0)",
                 paper_bgcolor="rgba(0,0,0,0)",
                 hoverlabel={
-                    "bgcolor": "#0c1a24",
+                    "bgcolor": _COLORS["hover_bg"],
                     "font_color": "white",
                     "bordercolor": "rgba(255,255,255,0.2)",
                 },
@@ -516,17 +546,17 @@ def render(path, entry_config=None):
                             ]
                         },
                         textinfo="label+percent",
-                        textfont={"color": "white"},
+                        textfont={"color": _COLORS["text"]},
                     )
                 )
                 fig_vir_pie.update_layout(
                     height=350,
                     margin={"l": 0, "r": 0, "t": 0, "b": 0},
                     paper_bgcolor="rgba(0,0,0,0)",
-                    font={"color": "white"},
+                    font={"color": _COLORS["text"]},
                     showlegend=False,
                 )
                 st.plotly_chart(fig_vir_pie, width="stretch")
 
-            with st.expander("Explore Pathogenecity by sequence"):
+            with st.expander("Explore pathogenicity by sequence"):
                 st.dataframe(df_patho)

@@ -7,23 +7,33 @@ import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
 
-from genotyper.config import LOCATION_FOLDER, PALETTE
+from genotyper.config import LOCATION_FOLDER, PALETTE, chart_theme
 
 _FASTA_EXTS = {".fasta", ".fas", ".fa", ".txt"}
 # ============================================================================
 
 
 def load_locations_database():
-    df_china = pd.read_csv(os.path.join(LOCATION_FOLDER, "china_provinces.csv"))
-    df_us = pd.read_csv(os.path.join(LOCATION_FOLDER, "US_capitals.csv"))
-    df_world = pd.read_csv(os.path.join(LOCATION_FOLDER, "countries.csv"))
-    df_russia = pd.read_csv(os.path.join(LOCATION_FOLDER, "russia_regions.csv"))
+    df_china = pd.read_csv(
+        os.path.join(LOCATION_FOLDER, "china_provinces.csv"), encoding="utf-8"
+    )
+    df_us = pd.read_csv(
+        os.path.join(LOCATION_FOLDER, "US_capitals.csv"), encoding="utf-8"
+    )
+    df_world = pd.read_csv(
+        os.path.join(LOCATION_FOLDER, "countries.csv"), encoding="utf-8"
+    )
+    df_russia = pd.read_csv(
+        os.path.join(LOCATION_FOLDER, "russia_regions.csv"), encoding="utf-8"
+    )
     return df_china, df_us, df_world, df_russia
 
 
 df_china, df_us, df_world, df_russia = load_locations_database()
 
-df_continent = pd.read_csv(os.path.join(LOCATION_FOLDER, "continent_map.csv"))
+df_continent = pd.read_csv(
+    os.path.join(LOCATION_FOLDER, "continent_map.csv"), encoding="utf-8"
+)
 CONTINENT_MAP = {
     k.replace("_", " "): v
     for k, v in zip(df_continent["country"], df_continent["continent"])
@@ -89,7 +99,7 @@ def build_map_dataframe(path):
     for file in os.listdir(path):
         if os.path.splitext(file)[1] in _FASTA_EXTS:
             file_path = os.path.join(path, file)
-            with open(file_path, "r") as f:
+            with open(file_path, encoding="utf-8-sig", errors="replace") as f:
                 for line in f:
                     if line.startswith(">"):
                         header = line.strip().lstrip(">")
@@ -274,14 +284,14 @@ def render(path):
                                 marker={"colors": world_colors},
                                 textinfo="label+percent",
                                 textposition="inside",
-                                textfont={"color": "white"},
+                                textfont={"color": chart_theme()["text"]},
                             )
                         )
                         fig_pie.update_layout(
                             height=350,
                             margin={"l": 0, "r": 0, "t": 20, "b": 0},
                             paper_bgcolor="rgba(0,0,0,0)",
-                            font={"color": "white"},
+                            font={"color": chart_theme()["text"]},
                             showlegend=False,
                         )
                         st.plotly_chart(
@@ -316,7 +326,9 @@ def render(path):
                                     x=df_c["genotype"],
                                     y=df_c["count"],
                                     marker={
-                                        "color": [geno_color[g] for g in df_c["genotype"]],
+                                        "color": [
+                                            geno_color[g] for g in df_c["genotype"]
+                                        ],
                                     },
                                     text=df_c["count"],
                                     textposition="inside",

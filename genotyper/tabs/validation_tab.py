@@ -1,5 +1,11 @@
-"""Validation tab : Repeats N times: randomly holds out sequences from entry's own ref dataset and tests them again's what's left"""
+"""Onglet de validation.
 
+Retire au hasard des séquences du jeu de référence de l'entrée, puis demande au
+génotypeur de les réattribuer avec ce qu'il reste. Répété N fois pour obtenir une
+précision moyenne plutôt qu'un tirage chanceux ou malchanceux.
+"""
+
+import io
 import os
 import random
 import re
@@ -11,6 +17,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from genotyper.analyzer import GenotypeIdentifier
+from genotyper.config import chart_theme
+from genotyper.exports import timestamped
 from genotyper.tabs.analyze_tab import load_all_references
 
 RESULT_PREFIX = "validation_results_"
@@ -76,12 +84,30 @@ def _apply_pattern(genotype, pattern):
     return m.group(0) if m else genotype
 
 
+def _format_duration(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}min {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {(seconds % 3600) // 60:02d}min"
+
+
+def _eta(started: float, done: int, total: int) -> str:
+    """Temps restant estimé, à partir des séquences déjà traitées."""
+    if done < 1:
+        return ""
+    remaining = (time.time() - started) / done * (total - done)
+    return f" - about {_format_duration(remaining)} left"
+
+
 def run_validation(references, holdout_size, n, method, genotype_pattern=""):
     rows = []
 
     total_steps = n * holdout_size
     progress = st.progress(0, text="Running validation...")
     step = 0
+    started = time.time()
 
     for run in range(n):
         holdout_headers = _stratified_holdout(references, holdout_size)
@@ -91,8 +117,15 @@ def run_validation(references, holdout_size, n, method, genotype_pattern=""):
 
         for header in holdout_headers:
             step += 1
+            # Temps restant estimé sur les séquences déjà traitées : en pairwise
+            # une validation complète peut durer des heures, et rien ne le disait
+            # avant d'avoir lancé.
             progress.progress(
-                step / total_steps, text=f"Run {run + 1}/{n} - {step}/{total_steps}"
+                step / total_steps,
+                text=(
+                    f"Run {run + 1}/{n} - {step}/{total_steps}"
+                    f"{_eta(started, step - 1, total_steps)}"
+                ),
             )
             true_genotype = _apply_pattern(header.split("|")[2], genotype_pattern)
             sequence = references[header]
@@ -112,7 +145,7 @@ def run_validation(references, holdout_size, n, method, genotype_pattern=""):
                 }
             )
 
-    progress.progress(1.0, text="Validation Complete !")
+    progress.progress(1.0, text="Validation Complete!")
     progress.empty()
     return pd.DataFrame(rows)
 
@@ -149,7 +182,7 @@ def render_results(df):
         margin={"l": 0, "r": 0, "t": 10, "b": 0},
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
-        font={"color": "white"},
+        font={"color": chart_theme()["text"]},
     )
     st.plotly_chart(fig_runs, width="stretch")
 
@@ -213,7 +246,7 @@ def render_results(df):
         margin={"l": 0, "r": 0, "t": 0, "b": 0},
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
-        font={"color": "white"},
+        font={"color": chart_theme()["text"]},
         xaxis={"type": "category"},
         yaxis={"type": "category", "autorange": "reversed"},
     )
@@ -221,7 +254,7 @@ def render_results(df):
 
     st.divider()
 
-    st.subheader("Most Frequent Confustion")
+    st.subheader("Most Frequent Confusions")
     df_miss = df[~df["Match"]]
     if df_miss.empty:
         st.success("No misclassification across any run.")
@@ -238,74 +271,63 @@ def render_results(df):
     st.divider()
 
     st.subheader("Export")
-    if st.button("Save validation report", type="primary"):
-        import sys
 
-        if getattr(sys, "frozen", False):
-            export_dir = os.path.join(
-                os.path.dirname(sys.executable), "exports", "validation"
-            )
-        else:
-            export_dir = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)),
-                "..",
-                "..",
-                "exports",
-                "validation",
-            )
-        os.makedirs(export_dir, exist_ok=True)
+    # Téléchargements plutôt qu'écriture dans un dossier du serveur : l'ancien
+    # bouton écrivait deux CSV sur la machine qui exécute l'application et
+    # n'affichait qu'un chemin.
+    df_summary = pd.DataFrame(
+        {
+            "Metric": [
+                "Mean Accuracy (%)",
+                "Standard Deviation",
+                "Number of Runs",
+                "Total Predictions",
+            ],
+            "Value": [f"{mean_acc:.2f}", f"{std_acc:.2f}", len(run_acc), len(df)],
+        }
+    )
+    df_per_run = run_acc.reset_index()
+    df_per_run.columns = ["Run", "Accuracy (%)"]
+    df_per_run["Accuracy (%)"] = df_per_run["Accuracy (%)"].map("{:.2f}".format)
 
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-
-        # Fichier 1 : prédictions brutes
-        df.to_csv(
-            os.path.join(export_dir, f"validation_predictions_{timestamp}.csv"),
-            index=False,
+    top_confusion_export = (
+        (
+            df_miss.groupby(["True Genotype", "Predicted Genotype"])
+            .size()
+            .reset_index(name="Count")
+            .sort_values("Count", ascending=False)
+            .head(20)
         )
+        if not df_miss.empty
+        else pd.DataFrame(columns=["True Genotype", "Predicted Genotype", "Count"])
+    )
 
-        # Fichier 2 : résumé global
-        run_acc = df.groupby("Run")["Match"].mean() * 100
-        mean_acc = run_acc.mean()
-        std_acc = run_acc.std() if len(run_acc) > 1 else 0
+    summary_buffer = io.StringIO()
+    summary_buffer.write("=== GLOBAL METRICS ===\n")
+    df_summary.to_csv(summary_buffer, index=False)
+    summary_buffer.write("\n=== ACCURACY PER RUN ===\n")
+    df_per_run.to_csv(summary_buffer, index=False)
+    summary_buffer.write("\n=== TOP CONFUSIONS ===\n")
+    top_confusion_export.to_csv(summary_buffer, index=False)
 
-        df_summary = pd.DataFrame(
-            {
-                "Metric": [
-                    "Mean Accuracy (%)",
-                    "Standard Deviation",
-                    "Number of Runs",
-                    "Total Predictions",
-                ],
-                "Value": [f"{mean_acc:.2f}", f"{std_acc:.2f}", len(run_acc), len(df)],
-            }
+    col_dl1, col_dl2 = st.columns(2)
+    with col_dl1:
+        st.download_button(
+            "Download summary (CSV)",
+            data=summary_buffer.getvalue(),
+            file_name=timestamped("validation_summary", "csv"),
+            mime="text/csv",
+            type="primary",
+            key="validation_summary_dl",
         )
-        df_per_run = run_acc.reset_index()
-        df_per_run.columns = ["Run", "Accuracy (%)"]
-        df_per_run["Accuracy (%)"] = df_per_run["Accuracy (%)"].map("{:.2f}".format)
-
-        df_miss = df[~df["Match"]]
-        top_confusion = (
-            (
-                df_miss.groupby(["True Genotype", "Predicted Genotype"])
-                .size()
-                .reset_index(name="Count")
-                .sort_values("Count", ascending=False)
-                .head(20)
-            )
-            if not df_miss.empty
-            else pd.DataFrame(columns=["True Genotype", "Predicted Genotype", "Count"])
+    with col_dl2:
+        st.download_button(
+            "Download predictions (CSV)",
+            data=df.to_csv(index=False),
+            file_name=timestamped("validation_predictions", "csv"),
+            mime="text/csv",
+            key="validation_predictions_dl",
         )
-
-        summary_path = os.path.join(export_dir, f"validation_summary_{timestamp}.csv")
-        with open(summary_path, "w", encoding="utf-8") as f:
-            f.write("=== GLOBAL METRICS ===\n")
-            df_summary.to_csv(f, index=False)
-            f.write("\n=== ACCURACY PER RUN ===\n")
-            df_per_run.to_csv(f, index=False)
-            f.write("\n=== TOP CONFUSIONS ===\n")
-            top_confusion.to_csv(f, index=False)
-
-        st.success(f"Saved to: {export_dir}")
 
 
 def render(path, entry_config=None):
@@ -323,7 +345,9 @@ def render(path, entry_config=None):
 
     if is_multi:
         gene_names = list(db_references.keys())
-        selected_gene = st.segmented_control("Gene", gene_names, default=gene_names[0])
+        selected_gene = st.segmented_control(
+            "Gene", gene_names, default=gene_names[0], key="validation_gene"
+        )
         if selected_gene not in gene_names:
             selected_gene = gene_names[0]
         references = db_references[selected_gene]
@@ -366,11 +390,20 @@ def render(path, entry_config=None):
     with col2:
         method_label = st.radio("Similarity Method", ["Pairwise", "Hamming"])
         if "Pairwise" in method_label:
-            st.caption("Pairwise is really slow ~1min per sequences.")
+            st.caption("Pairwise is slow: about one minute per held-out sequence.")
         if "Hamming" in method_label:
             st.caption(
                 "Only use hamming if you are sure that both the reference sequences and the sequences you will analyse are aligned between themselves."
             )
+
+    # Volume de calcul annoncé AVANT de lancer : en pairwise, 100 séquences sur
+    # 5 runs représentent des heures, et rien ne le signalait.
+    comparisons = int(n) * holdout_size * gene_total
+    st.caption(
+        f"{int(n)} run(s) x {holdout_size} sequence(s) = "
+        f"{int(n) * holdout_size} predictions, about {comparisons:,} sequence "
+        "comparisons."
+    )
 
     run = st.button("Run Validation Test", type="primary")
     clear = st.button("Clear results")

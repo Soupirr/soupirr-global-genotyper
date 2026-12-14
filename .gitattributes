@@ -1,0 +1,7 @@
+# Les FASTA et CSV de référence sont lus tels quels par l'application :
+# on garde des fins de ligne LF identiques sur toutes les machines.
+*.fasta text eol=lf
+*.fas text eol=lf
+*.csv text eol=lf
+*.py text eol=lf
+*.md text eol=lf

@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sgg"
+version = "2.3.0"
+description = "Soupirr's Global Genotyper - pathogen-agnostic sequence genotyping toolbox"
+readme = "README.md"
+license = { file = "LICENSE" }
+# 3.10 minimum : le code utilise des annotations PEP 604 (`dict | None`) évaluées
+# à l'exécution, qui lèvent une TypeError sous 3.9.
+requires-python = ">=3.10"
+
+dependencies = [
+    "streamlit==1.57.0",
+    "pandas==2.3.3",
+    "plotly==6.3.1",
+    "pydeck==0.9.2",
+    "biopython==1.86",
+    "kaleido==0.2.1",
+    "numpy>=1.26",
+]
+
+[tool.setuptools]
+packages = ["genotyper", "genotyper.tabs"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.urls]
+Repository = "https://github.com/Soupirr/soupirr-global-genotyper"
+Documentation = "https://github.com/Soupirr/soupirr-global-genotyper/wiki"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+# E/F = erreurs et noms inconnus, I = ordre des imports, UP = syntaxe moderne.
+# "B" (bugbear) et "SIM" remontent 8 points de style en plus : à activer quand tu
+# voudras les traiter, pour ne pas partir avec une CI rouge.
+select = ["E", "F", "I", "UP"]
+ignore = ["E501"]  # longueur de ligne : géré par le formateur
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# L'app se lance depuis la racine du dépôt (streamlit run app.py) : on garde la même
+# convention pour les tests, sans avoir à installer le paquet.
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning"]

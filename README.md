@@ -6,7 +6,7 @@
 
 # Soupirr's Global Genotyper
 
-![Python](https://img.shields.io/badge/python-3.9+-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/streamlit-1.57.0-FF4B4B?logo=streamlit&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-0078D4?logo=windows&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
@@ -23,9 +23,11 @@ For more information on how to use the app and how to add new entries, see the [
 
 ## Download
 
-Pre-built Windows executable available on the [Releases page](../../releases/latest).
-
-Download `v-_SGG-win.zip`, unzip, and double-click `Soupirr's Genotyper.exe`.
+| Platform | How to run it |
+|---|---|
+| **Windows** | Pre-built archive on the [Releases page](../../releases/latest): download the `.zip` of the latest tag, unzip it, double-click `Soupirr's Genotyper.exe`. Install it in a folder you can write to (not `C:\Program Files`), so the app can add reference datasets and save your theme. |
+| **Linux** | From source, see below. No binary is published. |
+| **macOS** | Untested. The source should run, the packaged build is Windows-only. |
 
 ---
 
@@ -33,25 +35,39 @@ Download `v-_SGG-win.zip`, unzip, and double-click `Soupirr's Genotyper.exe`.
 
 ### Requirements
 
-Python 3.9+ is required. Install system dependencies:
+**Python 3.10 or later** (the code uses `X | None` annotations evaluated at
+runtime, which fail on 3.9). Install the external tools — they are only needed
+for the phylogenetic trees, the rest of the application works without them:
 
 ```bash
+# Debian / Ubuntu
 sudo apt install python3 python3-pip mafft fasttree iqtree
+
+# Arch (AUR: none of the three is in the official repositories)
+yay -S mafft fasttree iq-tree
+
+# any system, with conda
+conda install -c bioconda mafft fasttree iqtree
 ```
 
-Install Python dependencies:
+Install Python dependencies and run:
 
 ```bash
 pip install -r requirements.txt
-```
-
-Then run:
-
-```bash
 streamlit run app.py
 ```
 
-The app will open in your browser at `http://localhost:8501`.
+The app will open in your browser at `http://localhost:8501`. If a tool is
+missing, the Phylogenetic Tree tab says which one and how to install it; the
+other tabs are unaffected.
+
+### Performance
+
+Comparing one sequence against a few thousand references with the Pairwise
+method is the heavy part of the application. It runs on several cores
+(`os.cpu_count() - 1`, capped at 8), which takes it from about 55 s to about
+9 s per sequence on a 16-core machine. Set `SGG_WORKERS=1` to force the old
+sequential behaviour, or `SGG_WORKERS=<n>` to pick the number of processes.
 
 ---
 
@@ -71,6 +87,9 @@ Tools used for alignment and tree construction:
 
 - **IQ-TREE2** - Minh BQ, Schmidt HA, Chernomor O, et al. *IQ-TREE 2: New Models and Efficient Methods for Phylogenetic Inference in the Genomic Era.* Molecular Biology and Evolution, 37(5):1530–1534, 2020. https://doi.org/10.1093/molbev/msaa015
 
+These three tools are bundled in the Windows archive. They keep their own
+licences, listed in [`third_party/README.md`](third_party/README.md) — this
+project's MIT licence covers only its own code.
 
 ### Newcastle Disease Virus Dataset Citation
 

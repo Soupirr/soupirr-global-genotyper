@@ -2,10 +2,12 @@
 __pycache__/
 *.py[cod]
 *.pyo
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 .env
 venv/
 .venv/
-launcher.py
 exports/
 
 # Streamlit - keep config.toml (theme), ignore secrets only
@@ -19,8 +21,11 @@ data/tmp/
 Thumbs.db
 
 # Deployement
+# launcher.py et le .spec sont suivis depuis la v2.3.0 : sans eux, la recette
+# de build n'est nulle part (voir BUILD.md). Seuls les artefacts et les
+# binaires tiers telecharges restent ignores.
 dist/
 build/
 *.spec.bak
-*.spec
 tools/
+third_party/*/

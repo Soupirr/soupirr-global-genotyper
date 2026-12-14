@@ -1,24 +1,34 @@
 """Phylogenetic Tree tab."""
 
 import os
-import time
+import tempfile
 
 import plotly.graph_objects as go
 import streamlit as st
 
 from genotyper import report
 from genotyper.analyzer import (
+    ExternalToolError,
     align_sequences_mafft,
     build_tree_fasttree,
     build_tree_iqtree2,
     clean_sequence,
     find_closest_neighbours,
     get_color,
+    missing_tools,
+    tree_safe_name,
     tree_to_newick,
     write_temp_fasta,
 )
-from genotyper.config import DATA_FOLDER, PALETTE
-from genotyper.tabs.analyze_tab import load_all_references
+from genotyper.config import PALETTE, chart_theme, current_theme
+from genotyper.exports import timestamped
+from genotyper.tabs.analyze_tab import load_all_references, option_label
+
+# Les fichiers de travail allaient dans data/tmp, à l'intérieur du dossier de
+# l'application : ils se retrouvaient embarqués dans l'archive publiée (avec les
+# séquences analysées et les chemins de la machine de build). Ils vont
+# maintenant dans le dossier temporaire du système, nettoyé automatiquement.
+TMP_PREFIX = "sgg_tree_"
 
 # ============================================================================
 
@@ -100,6 +110,7 @@ def tree_to_plotly(tree):
 
 def draw_tree(tree, title, multi_query=False):
     x_lines, y_lines, x_nodes, y_nodes, labels, n_leaves, _max_x = tree_to_plotly(tree)
+    colors = chart_theme()
 
     if multi_query:
         q_labels = list(
@@ -121,7 +132,7 @@ def draw_tree(tree, title, multi_query=False):
             x=x_lines,
             y=y_lines,
             mode="lines",
-            line={"color": "rgba(150,150,150,0.3)", "width": 1.5},
+            line={"color": colors["branch"], "width": 1.5},
             hoverinfo="none",
         )
     )
@@ -137,9 +148,9 @@ def draw_tree(tree, title, multi_query=False):
             textfont={
                 "size": 12,
                 "color": [
-                    q_colors.get(lab, "#2ECC71")
+                    q_colors.get(lab, colors["query"])
                     if lab.startswith("QUERY_")
-                    else "white"
+                    else colors["tip"]
                     for lab in labels
                 ],
             },
@@ -150,7 +161,7 @@ def draw_tree(tree, title, multi_query=False):
     fig.update_layout(
         title={
             "text": f"{title[:66]}",
-            "font": {"size": 24, "color": "white"},
+            "font": {"size": 24, "color": colors["title"]},
             "x": 0,
             "xanchor": "left",
         },
@@ -170,8 +181,8 @@ def draw_tree(tree, title, multi_query=False):
             "showticklabels": False,
             "fixedrange": False,
         },
-        plot_bgcolor="#060d14",
-        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor=colors["plot"],
+        paper_bgcolor=colors["paper"],
         shapes=[
             {
                 "type": "rect",
@@ -181,9 +192,7 @@ def draw_tree(tree, title, multi_query=False):
                 "y0": 0,
                 "x1": 1,
                 "y1": 1,
-                "line": {
-                    "color": "rgba(255,255,255,0.3)", "width": 1
-                },  # subtle white border
+                "line": {"color": colors["border"], "width": 1},
             }
         ],
         dragmode="pan",
@@ -195,16 +204,15 @@ def draw_tree(tree, title, multi_query=False):
         width="stretch",
         config={"scrollZoom": True, "displayModeBar": True},
     )
-    if st.button("Save tree (Newick)", key=f"newick_dl_{title}"):
-        import sys
-        base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
-        export_dir = os.path.join(base, "exports", "trees")
-        os.makedirs(export_dir, exist_ok=True)
-        fname = f"{title[:50].replace(' ', '_')}_{time.strftime('%Y%m%d_%H%M%S')}.nwk"
-        export_path = os.path.join(export_dir, fname)
-        with open(export_path, "w") as f:
-            f.write(tree_to_newick(tree))
-        st.success(f"Saved to: {export_path}")
+    # Téléchargement direct : le nom de fichier venait de l'en-tête FASTA, qui
+    # contient `|`, `?` et parfois `/` — l'écriture échouait sous Windows.
+    st.download_button(
+        "Download tree (Newick)",
+        data=tree_to_newick(tree),
+        file_name=timestamped(title, "nwk", max_length=50),
+        mime="text/plain",
+        key=f"newick_dl_{title}",
+    )
 
 
 # ============================================================================
@@ -216,6 +224,11 @@ def render(path):
     is_multi = bool(references and isinstance(next(iter(references.values())), dict))
 
     st.header("Phylogenetic Tree")
+
+    # Vérification des outils externes avant de proposer quoi que ce soit : sans ça,
+    # l'absence de MAFFT ne se voyait qu'à la fin, sous forme d'arbre vide.
+    for missing in missing_tools():
+        st.warning(f"⚠ {missing}")
 
     has_analysis = (
         "multi_results" in st.session_state
@@ -296,8 +309,10 @@ def render(path):
             all_sequences = st.session_state["all_sequences"]
 
         tree_type = st.session_state.get("tree_type", "Per-query")
-        tmp_dir = os.path.join(DATA_FOLDER, "tmp")
-        os.makedirs(tmp_dir, exist_ok=True)
+        # La méthode de similarité choisie dans l'onglet d'analyse sert aussi à
+        # choisir les voisins : la sélection se faisait toujours en Hamming, ce
+        # qui donnait des voisins arbitraires pour une séquence partielle.
+        neighbour_method = st.session_state.get("method", "hamming")
 
         if tree_type == "Combined":
             if "combined_tree" not in st.session_state:
@@ -306,27 +321,45 @@ def render(path):
                     pool = {}
                     for qseq in all_sequences.values():
                         for h, s, _ in find_closest_neighbours(
-                            qseq, active_refs, n=n_per
+                            qseq, active_refs, n=n_per, method=neighbour_method
                         ):
                             pool[h] = s
-                    tmp_fasta = os.path.join(tmp_dir, "combined_input.fasta")
-                    tmp_align = os.path.join(tmp_dir, "combined_aligned.fasta")
-                    with open(tmp_fasta, "w") as f:
-                        f.writelines(f">QUERY_{qh}\n{clean_sequence(qs)}\n" for qh, qs in all_sequences.items())
-                        for h, s in pool.items():
-                            f.write(f">{h}\n{clean_sequence(s)}\n")
-                    align_sequences_mafft(tmp_fasta, tmp_align)
-                    tree_builder = (
-                        build_tree_iqtree2
-                        if st.session_state.get("tree_method") == "IQ-TREE2"
-                        else build_tree_fasttree
-                    )
-                    st.session_state["combined_tree"] = tree_builder(tmp_align)
+                    # Dossier temporaire propre à ce calcul : les noms étaient fixes et
+                    # partagés, donc deux onglets ouverts en même temps mélangeaient
+                    # leurs alignements et les fichiers annexes d'IQ-TREE.
+                    with tempfile.TemporaryDirectory(prefix=TMP_PREFIX) as work_dir:
+                        tmp_fasta = os.path.join(work_dir, "combined_input.fasta")
+                        tmp_align = os.path.join(work_dir, "combined_aligned.fasta")
+                        # tree_safe_name : MAFFT et FastTree coupent les noms au
+                        # premier espace, ce qui effaçait le génotype des feuilles
+                        # (et donc leur couleur) sur trois jeux sur quatre.
+                        with open(tmp_fasta, "w", encoding="utf-8") as f:
+                            f.writelines(
+                                f">QUERY_{tree_safe_name(qh)}\n{clean_sequence(qs)}\n"
+                                for qh, qs in all_sequences.items()
+                            )
+                            for h, s in pool.items():
+                                f.write(f">{tree_safe_name(h)}\n{clean_sequence(s)}\n")
+                        tree_builder = (
+                            build_tree_iqtree2
+                            if st.session_state.get("tree_method") == "IQ-TREE2"
+                            else build_tree_fasttree
+                        )
+                        try:
+                            align_sequences_mafft(tmp_fasta, tmp_align)
+                            st.session_state["combined_tree"] = tree_builder(tmp_align)
+                            st.session_state.pop("combined_tree_error", None)
+                        except ExternalToolError as exc:
+                            st.session_state["combined_tree"] = None
+                            st.session_state["combined_tree_error"] = str(exc)
 
             tree = st.session_state["combined_tree"]
             if tree is None:
-                st.warning(
-                    "Could not build the combined tree - try re-running the analysis."
+                st.error(
+                    st.session_state.get(
+                        "combined_tree_error",
+                        "Could not build the combined tree - try re-running the analysis.",
+                    )
                 )
             else:
                 draw_tree(tree, "Combined tree - All queries", multi_query=True)
@@ -335,42 +368,62 @@ def render(path):
             if "trees" not in st.session_state:
                 st.session_state["trees"] = {}
 
+            tree_errors = st.session_state.setdefault("tree_errors", {})
+
             for header, sequence in all_sequences.items():
                 if header not in st.session_state["trees"]:
                     with st.spinner(f"Building tree for {header[:40]}..."):
                         neighbours = find_closest_neighbours(
-                            sequence, active_refs, n=st.session_state["n_neighbours"]
+                            sequence,
+                            active_refs,
+                            n=st.session_state["n_neighbours"],
+                            method=neighbour_method,
                         )
-                        tmp_fasta = os.path.join(tmp_dir, "tmp_input.fasta")
-                        tmp_aligned = os.path.join(tmp_dir, "tmp_aligned.fasta")
-                        write_temp_fasta(header, sequence, neighbours, tmp_fasta)
-                        align_sequences_mafft(tmp_fasta, tmp_aligned)
-                        tree_builder = (
-                            build_tree_iqtree2
-                            if st.session_state.get("tree_method") == "IQ-TREE2"
-                            else build_tree_fasttree
-                        )
-                        tree = tree_builder(tmp_aligned)
-                        if tree is None:
-                            st.warning(f"Could not build tree for {header[:40]}")
-                        else:
-                            st.session_state["trees"][header] = tree
+                        # Un dossier temporaire par arbre (voir le mode Combined)
+                        with tempfile.TemporaryDirectory(prefix=TMP_PREFIX) as work_dir:
+                            tmp_fasta = os.path.join(work_dir, "input.fasta")
+                            tmp_aligned = os.path.join(work_dir, "aligned.fasta")
+                            write_temp_fasta(header, sequence, neighbours, tmp_fasta)
+                            tree_builder = (
+                                build_tree_iqtree2
+                                if st.session_state.get("tree_method") == "IQ-TREE2"
+                                else build_tree_fasttree
+                            )
+                            try:
+                                align_sequences_mafft(tmp_fasta, tmp_aligned)
+                                st.session_state["trees"][header] = tree_builder(
+                                    tmp_aligned
+                                )
+                                tree_errors.pop(header, None)
+                            except ExternalToolError as exc:
+                                tree_errors[header] = str(exc)
+                                st.error(f"{header[:40]}: {exc}")
 
-            tree_tabs = st.tabs([h[:30] for h in all_sequences])
+            tree_tabs = st.tabs(
+                [option_label(h, i, width=28) for i, h in enumerate(all_sequences)]
+            )
             for i, (header, sequence) in enumerate(all_sequences.items()):
                 with tree_tabs[i]:
                     if header not in st.session_state["trees"]:
-                        st.warning(f"Tree unavailable for {header[:40]}")
+                        st.error(
+                            tree_errors.get(
+                                header, f"Tree unavailable for {header[:40]}"
+                            )
+                        )
                         continue
                     draw_tree(st.session_state["trees"][header], header)
 
-    # --- Export Report Mono ---
-    if not is_multi and "report_export_df" in st.session_state:
+    # --- Export Report ---
+    # Le rapport était réservé au mode mono-gène : l'entrée multi-gènes, la plus
+    # riche du projet, était la seule à ne pas pouvoir en produire.
+    if "report_export_df" in st.session_state:
         st.divider()
         st.subheader("Export Report")
         tree_figs = st.session_state.get("report_tree_figs", {})
         matrix_fig = st.session_state.get("report_matrix_fig")
-        all_results = st.session_state.get("all_results", [])
+        results = st.session_state.get(
+            "multi_results" if is_multi else "all_results", []
+        )
         method = st.session_state.get("method", "hamming")
         elapsed_time = st.session_state.get("elapsed_time", 0)
         export_df = st.session_state["report_export_df"]
@@ -379,21 +432,22 @@ def render(path):
             st.caption("Tip: build trees above first to include them in the report.")
         if st.button("Generate Report", type="primary"):
             st.session_state["report_html"] = report.build_report_html(
-                all_results=all_results,
+                all_results=results,
                 export_df=export_df,
                 method=method,
                 elapsed_time=elapsed_time,
                 matrix_fig=matrix_fig,
                 tree_figs=tree_figs,
                 entry_name=os.path.basename(path),
+                theme=current_theme(),
             )
-        if "report_html" in st.session_state and st.button("Save Report (HTML)"):
-            import sys
-            base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
-            export_dir = os.path.join(base, "exports", "reports")
-            os.makedirs(export_dir, exist_ok=True)
-            fname = f"genotyper_report_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}.html"
-            export_path = os.path.join(export_dir, fname)
-            with open(export_path, "w", encoding="utf-8") as f:
-                f.write(st.session_state["report_html"])
-            st.success(f"Saved to: {export_path}")
+        if "report_html" in st.session_state:
+            st.download_button(
+                "Download Report (HTML)",
+                data=st.session_state["report_html"],
+                file_name=timestamped(
+                    f"genotyper_report_{os.path.basename(path)}", "html"
+                ),
+                mime="text/html",
+                key="report_download",
+            )

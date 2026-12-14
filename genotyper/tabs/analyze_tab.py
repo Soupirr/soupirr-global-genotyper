@@ -10,19 +10,34 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from genotyper.analyzer import (
-    CleavageSiteAnalyzer,
     FASTAParser,
-    SequenceSimilarity,
     analyze_sequence,
+    score_all,
     unpack_top_match,
 )
+from genotyper.config import NOTIFICATION_SOUND, chart_theme
+from genotyper.exports import timestamped
 
 if platform.system() == "Windows":
     import winsound
 
 
-def _save_matrix_png(fig_matrix, filename_base):
-    import sys
+# Le son de fin d'analyse se chargeait depuis un chemin relatif : il ne marchait
+# que si l'application était lancée depuis son propre dossier, et échouait
+# silencieusement sinon.
+def _play_done_sound():
+    if platform.system() != "Windows" or not os.path.exists(NOTIFICATION_SOUND):
+        return
+    try:
+        winsound.PlaySound(
+            NOTIFICATION_SOUND, winsound.SND_FILENAME | winsound.SND_ASYNC
+        )
+    except RuntimeError:
+        pass  # un son muet ne doit jamais interrompre une analyse
+
+
+def _matrix_png_bytes(fig_matrix):
+    """Rend la matrice en PNG sur fond blanc (lisible et imprimable)."""
     fig_export = go.Figure(fig_matrix)
     fig_export.update_layout(
         paper_bgcolor="white",
@@ -30,7 +45,9 @@ def _save_matrix_png(fig_matrix, filename_base):
         font={"color": "#111111"},
         margin={"t": 50, "l": 100, "r": 60, "b": 100},
     )
-    fig_export.update_xaxes(tickfont={"color": "#111111"}, tickangle=-45, automargin=True)
+    fig_export.update_xaxes(
+        tickfont={"color": "#111111"}, tickangle=-45, automargin=True
+    )
     fig_export.update_yaxes(tickfont={"color": "#111111"}, automargin=True)
     fig_export.update_traces(
         colorbar={
@@ -38,12 +55,151 @@ def _save_matrix_png(fig_matrix, filename_base):
             "tickfont": {"color": "#111111"},
         }
     )
-    base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
-    export_dir = os.path.join(base, "exports", "reports")
-    os.makedirs(export_dir, exist_ok=True)
-    path = os.path.join(export_dir, f"{filename_base}_{time.strftime('%Y%m%d_%H%M%S')}.png")
-    fig_export.write_image(path, width=800, height=700)
-    return path
+    return fig_export.to_image(format="png", width=800, height=700)
+
+
+# Étiquette d'un sélecteur ou d'un axe. Les étiquettes étaient simplement
+# tronquées (20 caractères) : avec des en-têtes qui commencent pareil, elles
+# devenaient identiques, et comme la sélection se faisait par recherche de
+# l'étiquette, l'application affichait toujours la première séquence. Le numéro
+# en préfixe garantit qu'elles restent distinctes.
+def option_label(header: str, index: int, width: int = 24) -> str:
+    text = str(header)
+    if len(text) > width:
+        text = text[: width - 1] + "…"
+    return f"{index + 1}. {text}"
+
+
+# La matrice était construite deux fois (mono et multi-gènes), avec les mêmes
+# couleurs sombres codées en dur et les mêmes étiquettes tronquées à 10
+# caractères — donc illisibles et ambiguës dès que les en-têtes se ressemblaient.
+def similarity_matrix_figure(headers, sequences):
+    colors = chart_theme()
+    labels = [option_label(h, i, width=14) for i, h in enumerate(headers)]
+
+    matrix = []
+    for seq in sequences:
+        matrix.append(score_all(seq, list(sequences), "pairwise"))
+
+    hover_text = [
+        [
+            f"{headers[i]}<br>{headers[j]}<br>Similarity: {matrix[i][j]:.1f}%"
+            for j in range(len(headers))
+        ]
+        for i in range(len(headers))
+    ]
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=matrix,
+            x=labels,
+            y=labels,
+            colorscale="RdYlGn_r",
+            zmid=85,
+            text=[[f"{val:.2f}%" for val in row] for row in matrix],
+            texttemplate="%{text}",
+            textfont={"size": 10},
+            colorbar={"title": "Similarity %"},
+            hovertext=hover_text,
+            hovertemplate="%{hovertext}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        height=500,
+        width=640,
+        plot_bgcolor=colors["plot"],
+        paper_bgcolor=colors["paper"],
+        font={"color": colors["text"]},
+        margin={"t": 40, "l": 50, "r": 50, "b": 50},
+    )
+    return fig
+
+
+# Téléchargement plutôt qu'écriture dans un dossier du serveur : l'utilisateur
+# récupère le fichier dans son navigateur, y compris si l'application n'est pas
+# lancée sur sa machine. Le PNG n'est calculé qu'à la demande (~3 s).
+def matrix_download_button(fig_matrix, stem: str) -> None:
+    state_key = f"png_{stem}"
+    if st.button("Prepare PNG export", key=f"prepare_{stem}"):
+        try:
+            st.session_state[state_key] = _matrix_png_bytes(fig_matrix)
+        except Exception as exc:  # noqa: BLE001 - kaleido absent ou en échec
+            st.session_state.pop(state_key, None)
+            st.error(f"Could not render the PNG: {exc}")
+    if state_key in st.session_state:
+        st.download_button(
+            "Download matrix (PNG)",
+            data=st.session_state[state_key],
+            file_name=timestamped(stem, "png"),
+            mime="image/png",
+            key=f"download_{stem}",
+        )
+
+
+# Affichage d'un cadre de lecture. Cette fonction existait en double (mono et
+# multi-gènes) et recherchait elle-même la position du motif, avec une méthode
+# différente de celle de l'analyse : elle surlignait la PREMIÈRE occurrence,
+# alors que le verdict retient celle la plus proche du site attendu. Sur une
+# séquence avec deux occurrences, le surlignage ne montrait donc pas le motif
+# qui a décidé du résultat. On réutilise maintenant la position calculée par
+# l'analyse (motif_position).
+def display_reading_frame(cleavage: dict) -> None:
+    if not cleavage["cleavage_region_found"]:
+        st.warning("Could not analyze cleavage site. Sequence may be incomplete.")
+        return
+
+    colors = chart_theme()
+    motif = cleavage["motif_type"]
+    protein = cleavage["cleavage_protein"] or ""
+    match_idx = cleavage.get("motif_position")
+    motif_found = match_idx is not None and bool(motif)
+
+    box = (
+        "font-size:20px; text-align:center; font-family:monospace; "
+        f"background-color:{colors['plot']}; padding:8px; border-radius:4px; "
+        f"border:1px solid {colors['border']}; color:{colors['text']};"
+    )
+
+    col1, col2, col3 = st.columns([3, 1, 1])
+    with col1:
+        st.write("**Cleavage Region (protein):**")
+        if motif_found:
+            before = protein[:match_idx]
+            matched = protein[match_idx : match_idx + len(motif)]
+            after = protein[match_idx + len(motif) :]
+            st.markdown(
+                f"<div style='{box}'>{before}"
+                f"<span style='color:#00dac7'>{matched}</span>{after}</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(f"<div style='{box}'>{protein}</div>", unsafe_allow_html=True)
+    with col2:
+        st.write("**Motif Found:**")
+        st.code(motif if motif_found else "Not found", language="text")
+    with col3:
+        st.write("**Motif Category:**")
+        st.code(f"{cleavage['motif_category'] or 'Unknown'}", language="text")
+
+    pathogenicity = cleavage["pathogenicity"]
+    if pathogenicity == "Undetermined":
+        st.warning("Undetermined")
+        st.write(
+            "No known cleavage site motif was found in the expected region. "
+            "The sequence may be incomplete or represent an unusual strain."
+        )
+    else:
+        st.info(f"**{pathogenicity.capitalize()}**")
+
+
+def display_reading_frames(result: dict) -> None:
+    frames = st.tabs(["Main Reading Frame", "Reading Frame +1", "Reading Frame -1"])
+    for tab, key in zip(
+        frames, ("cleavage_main", "cleavage_plus_one", "cleavage_minus_one")
+    ):
+        with tab:
+            display_reading_frame(result[key])
+
 
 # ============================================================================
 
@@ -128,6 +284,39 @@ def _combined_genotype(gene_results, gene_configs):
 
 # ============================================================================
 
+# Libellés courts des statuts d'attribution (voir analyze_sequence)
+STATUS_LABEL = {
+    "assigned": "OK",
+    "low_coverage": "low coverage",
+    "unassigned": "unassigned",
+    "no_reference": "no reference",
+}
+
+
+# Message à afficher quand le résultat ne doit pas être lu comme une attribution
+# fiable. Renvoie None quand tout va bien.
+def assignment_notice(result) -> str | None:
+    status = result.get("assignment_status")
+    if status == "low_coverage":
+        return (
+            f"⚠ Partial sequence: {result['coverage']:.0%} of the reference length "
+            f"(median {result['median_ref_length']} bp, minimum "
+            f"{result['min_coverage']:.0%}). Similarity is measured on the overlapping "
+            "region only, so a high score here does **not** confirm the genotype. "
+            "Treat the call as indicative."
+        )
+    if status == "unassigned":
+        return (
+            "⚠ Unassigned: the best reference stays below the similarity floor set for "
+            "this dataset. The query may belong to a genotype absent from the database."
+        )
+    if status == "no_reference":
+        return "⚠ No reference sequence could be compared."
+    return None
+
+
+# ============================================================================
+
 
 def render(path, config=None):
     references, _files_count, total_count, load_errors = load_all_references(path)
@@ -163,13 +352,19 @@ def render(path, config=None):
     with col_config:
         st.subheader("⚙ Configuration")
 
-        similarity_method = st.radio(  # bouton radio pour selectionner la méthode d'analyse
-            "Similarity Method",
-            ["Pairwise", "Hamming"],
-            help="Hamming: simple mismatch count. Pairwise: accounts for insertions/deletions (Uses Needleman-Wunsch algorythm)",
+        similarity_method = (
+            st.radio(  # bouton radio pour selectionner la méthode d'analyse
+                "Similarity Method",
+                ["Pairwise", "Hamming"],
+                help=(
+                    "Hamming: position-by-position comparison, fast, needs sequences "
+                    "already aligned to the references. Pairwise: Needleman-Wunsch "
+                    "alignment with free end gaps, handles insertions and deletions."
+                ),
+            )
         )
 
-        # Alerte pour la méthode de Leveshtein
+        # Avertissement propre à la méthode Hamming
         if "Hamming" in similarity_method:
             st.warning(
                 "Faster but only works if sequences are already aligned to references."
@@ -321,13 +516,9 @@ def render(path, config=None):
                                 }
                             )
 
-                        if platform.system() == "Windows":
-                            winsound.PlaySound(
-                                "misc/notification.wav",
-                                winsound.SND_FILENAME | winsound.SND_ASYNC,
-                            )
+                        _play_done_sound()
 
-                        progress_bar.progress(1, text="Analysis complete !")
+                        progress_bar.progress(1, text="Analysis complete!")
                         progress_bar.empty()
                         st.session_state["multi_results"] = multi_results
                         st.session_state["elapsed_time"] = time.time() - start_time
@@ -407,7 +598,10 @@ def render(path, config=None):
                 if not input_fasta or input_fasta.strip() == "":
                     st.error("Please provide a sequence to analyze")
                 elif not input_fasta.strip().startswith(">"):
-                    st.error("Please provide a correct sequence")
+                    st.error(
+                        "The input must be in FASTA format: a header line starting "
+                        "with '>', then the sequence."
+                    )
                 else:
                     all_sequences = FASTAParser.parse_text(input_fasta)
                     all_results = []
@@ -427,11 +621,7 @@ def render(path, config=None):
                             pathogenicity_config=pathogenicity_config,
                         )
                         all_results.append(result)
-                    if platform.system() == "Windows":
-                        winsound.PlaySound(
-                            "misc/notification.wav",
-                            winsound.SND_FILENAME | winsound.SND_ASYNC,
-                        )
+                    _play_done_sound()
                     progress_bar.progress(1, text="Analysis complete!")
                     progress_bar.empty()
 
@@ -457,18 +647,21 @@ def render(path, config=None):
         st.info(f"Analysis took **{elapsed_time:.2f} seconds**")
         st.divider()
 
-        # Sélection du specimen via segmented control
-        specimen_labels = [
-            next(iter(r["genes"].values()))["input_header"][:20] for r in multi_results
+        # Sélection du specimen via segmented control. On sélectionne par indice :
+        # chercher l'étiquette renvoyait le premier spécimen dès que deux
+        # en-têtes commençaient pareil.
+        specimen_headers = [
+            next(iter(r["genes"].values()))["input_header"] for r in multi_results
         ]
-        selected_label = st.segmented_control(
-            "", specimen_labels, default=specimen_labels[0]
+        selected_idx = st.segmented_control(
+            "Specimen",
+            list(range(len(multi_results))),
+            default=0,
+            format_func=lambda i: option_label(specimen_headers[i], i),
+            key="multi_specimen_select",
         )
-        selected_idx = (
-            specimen_labels.index(selected_label)
-            if selected_label in specimen_labels
-            else 0
-        )
+        if selected_idx is None:
+            selected_idx = 0
         specimen = multi_results[selected_idx]
 
         gene_results = specimen["genes"]
@@ -524,6 +717,10 @@ def render(path, config=None):
                             "Similarity Method",
                             "Hamming" if method == "hamming" else "Pairwise",
                         )
+                    notice_multi = assignment_notice(result)
+                    if notice_multi:
+                        st.warning(notice_multi)
+
                     if method == "hamming" and top_match["avg_similarity"] < 95:
                         st.warning(
                             "⚠ Average Similarity below 95% — consider Pairwise method."
@@ -555,72 +752,7 @@ def render(path, config=None):
                 if not result.get("pathogenicity_configured"):
                     st.info("No pathogenicity configuration for this gene.")
                 else:
-
-                    def display_reading_frame_X(cleavage):
-                        if cleavage["cleavage_region_found"]:
-                            motif = cleavage["motif_type"]
-                            protein = cleavage["cleavage_protein"]
-                            match_idx = None
-                            if motif and protein:
-                                for i in range(len(protein) - len(motif) + 1):
-                                    if CleavageSiteAnalyzer.motif_matches(
-                                        motif, protein[i : i + len(motif)]
-                                    ):
-                                        match_idx = i
-                                        break
-                            motif_found = match_idx is not None
-                            col1, col2, col3 = st.columns([3, 1, 1])
-                            with col1:
-                                st.write("**Cleavage Region (protein):**")
-                                if motif_found:
-                                    before = protein[:match_idx]
-                                    matched = protein[
-                                        match_idx : match_idx + len(motif)
-                                    ]
-                                    after = protein[match_idx + len(motif) :]
-                                    st.markdown(
-                                        f"<div style='font-size:20px; text-align:center; font-family:monospace; background-color:#0e1117; padding:8px; border-radius:4px; border:1px solid rgba(255,255,255,0.2);'>{before}<span style='color:#00dac7'>{matched}</span>{after}</div>",
-                                        unsafe_allow_html=True,
-                                    )
-                                else:
-                                    st.markdown(
-                                        f"<div style='font-size:20px; text-align:center; font-family:monospace; background-color:#0e1117; padding:8px; border-radius:4px; border:1px solid rgba(255,255,255,0.2); color:#868d2f;'>{protein}</div>",
-                                        unsafe_allow_html=True,
-                                    )
-                            with col2:
-                                st.write("**Motif Found:**")
-                                st.code(
-                                    motif if motif_found else "Not found",
-                                    language="text",
-                                )
-                            with col3:
-                                st.write("**Motif Category:**")
-                                st.code(
-                                    f"{cleavage['motif_category'] or 'Unknown'}",
-                                    language="text",
-                                )
-                            pathogenicity = cleavage["pathogenicity"]
-                            if pathogenicity == "Undetermined":
-                                st.warning("Undetermined")
-                                st.write(
-                                    "No known cleavage site motif found in the expected region."
-                                )
-                            else:
-                                st.info(f"**{pathogenicity.capitalize()}**")
-                        else:
-                            st.warning(
-                                "Could not analyze cleavage site. Sequence may be incomplete."
-                            )
-
-                    cadre_1x, cadre_2x, cadre_3x = st.tabs(
-                        ["Main Reading Frame", "Reading Frame +1", "Reading Frame -1"]
-                    )
-                    with cadre_1x:
-                        display_reading_frame_X(result["cleavage_main"])
-                    with cadre_2x:
-                        display_reading_frame_X(result["cleavage_plus_one"])
-                    with cadre_3x:
-                        display_reading_frame_X(result["cleavage_minus_one"])
+                    display_reading_frames(result)
 
         if show_matrix and "multi_gene_sequences" in st.session_state:
             multi_gene_sequences = st.session_state["multi_gene_sequences"]
@@ -635,48 +767,11 @@ def render(path, config=None):
                     with matrix_tab:
                         headers = list(gene_seqs.keys())
                         seqs = list(gene_seqs.values())
-                        matrix = [
-                            [
-                                SequenceSimilarity.pairwise_similarity(s1, s2)
-                                for s2 in seqs
-                            ]
-                            for s1 in seqs
-                        ]
-                        hover_text = [
-                            [
-                                f"{headers[i]}<br>{headers[j]}<br>Similarity: {matrix[i][j]:.1f}%"
-                                for j in range(len(headers))
-                            ]
-                            for i in range(len(headers))
-                        ]
-                        fig_matrix = go.Figure(
-                            data=go.Heatmap(
-                                z=matrix,
-                                x=[h[:10] for h in headers],
-                                y=[h[:10] for h in headers],
-                                colorscale="RdYlGn_r",
-                                zmid=85,
-                                text=[[f"{val:.2f}%" for val in row] for row in matrix],
-                                texttemplate="%{text}",
-                                textfont={"size": 10},
-                                colorbar={"title": "Similarity %"},
-                                hovertext=hover_text,
-                                hovertemplate="%{hovertext}<extra></extra>",
-                            )
-                        )
-                        fig_matrix.update_layout(
-                            height=500,
-                            width=600,
-                            plot_bgcolor="#060d14",
-                            paper_bgcolor="#060d14",
-                            margin={"t": 40, "l": 50, "r": 50, "b": 50},
-                        )
+                        fig_matrix = similarity_matrix_figure(headers, seqs)
                         st.plotly_chart(
                             fig_matrix, width="content", key=f"matrix_{gene}"
                         )
-                        if st.button("Save matrix (PNG)", key=f"save_matrix_{gene}"):
-                            path = _save_matrix_png(fig_matrix, f"matrix_{gene}")
-                            st.success(f"Saved to: {path}")
+                        matrix_download_button(fig_matrix, f"matrix_{gene}")
 
         st.divider()
         st.subheader("Full Analysis Details")
@@ -692,20 +787,18 @@ def render(path, config=None):
                 row[f"{gene} - Avg Score (%)"] = top["avg_similarity"] if top else "N/A"
                 row[f"{gene} - Best Score (%)"] = top["best_score"] if top else "N/A"
                 if result.get("pathogenicity_configured"):
-                    frames = [
-                        (result["cleavage_main"], "Main"),
-                        (result["cleavage_plus_one"], "+1"),
-                        (result["cleavage_minus_one"], "-1"),
+                    # Verdict = cadre principal uniquement (voir le mode mono)
+                    row[f"{gene} - Pathogenicity"] = result["cleavage_main"][
+                        "pathogenicity"
                     ]
-                    best_cleavage = next(
-                        (c for c, _ in frames if c["pathogenicity"] != "Undetermined"),
-                        None,
-                    )
-                    row[f"{gene} - Pathogenicity"] = (
-                        best_cleavage["pathogenicity"]
-                        if best_cleavage
-                        else "Undetermined"
-                    )
+            # Une seule colonne de statut pour le spécimen : la liste des gènes dont le
+            # génotype n'est pas interprétable tel quel (couverture, plancher, références)
+            flagged = [
+                f"{gene} ({STATUS_LABEL.get(res['assignment_status'], res['assignment_status'])})"
+                for gene, res in gene_results.items()
+                if res.get("assignment_status") != "assigned"
+            ]
+            row["Status"] = "OK" if not flagged else ", ".join(flagged)
             export_rows.append(row)
         export_df = pd.DataFrame(export_rows)
         st.dataframe(export_df, width="stretch", hide_index=True)
@@ -728,12 +821,19 @@ def render(path, config=None):
         st.info(f"Analysis took **{elapsed_time:.2f} seconds**")
         st.divider()
 
-        # Sélection de la séquence via segmented control
-        seq_labels = [r["input_header"][:20] for r in all_results]
-        selected_label = st.segmented_control("", seq_labels, default=seq_labels[0])
-        selected_idx = (
-            seq_labels.index(selected_label) if selected_label in seq_labels else 0
+        # Sélection de la séquence via segmented control, par indice : voir le
+        # commentaire du mode multi-gènes (deux en-têtes au même début donnaient
+        # deux étiquettes identiques et la mauvaise séquence était affichée).
+        seq_headers = [r["input_header"] for r in all_results]
+        selected_idx = st.segmented_control(
+            "Sequence",
+            list(range(len(all_results))),
+            default=0,
+            format_func=lambda i: option_label(seq_headers[i], i),
+            key="mono_seq_select",
         )
+        if selected_idx is None:
+            selected_idx = 0
         results = all_results[selected_idx]
 
         st.subheader("Sequence Information")
@@ -764,6 +864,10 @@ def render(path, config=None):
                     "Similarity Method",
                     "Hamming" if "Hamming" in similarity_method else "Pairwise",
                 )
+
+            notice = assignment_notice(results)
+            if notice:
+                st.warning(notice)
 
             if method == "hamming" and matches and top_match["avg_similarity"] < 95:
                 st.warning(
@@ -806,68 +910,7 @@ def render(path, config=None):
                 "Add a cleavage site position and motif file when creating the entry to enable this analysis."
             )
         else:
-
-            def display_reading_frame(cleavage: dict):
-                if cleavage["cleavage_region_found"]:
-                    motif = cleavage["motif_type"]
-                    protein = cleavage["cleavage_protein"]
-                    match_idx = None
-                    if motif and protein:
-                        for i in range(len(protein) - len(motif) + 1):
-                            if CleavageSiteAnalyzer.motif_matches(
-                                motif, protein[i : i + len(motif)]
-                            ):
-                                match_idx = i
-                                break
-                    motif_found = match_idx is not None
-                    col1, col2, col3 = st.columns([3, 1, 1])
-                    with col1:
-                        st.write("**Cleavage Region (protein):**")
-                        if motif_found:
-                            before = protein[:match_idx]
-                            matched = protein[match_idx : match_idx + len(motif)]
-                            after = protein[match_idx + len(motif) :]
-                            st.markdown(
-                                f"<div style='font-size:20px; text-align:center; font-family:monospace; background-color:#0e1117; padding:8px; border-radius:4px; border:1px solid rgba(255,255,255,0.2);'>{before}<span style='color:#00dac7'>{matched}</span>{after}</div>",
-                                unsafe_allow_html=True,
-                            )
-                        else:
-                            st.markdown(
-                                f"<div style='font-size:20px; text-align:center; font-family:monospace; background-color:#0e1117; padding:8px; border-radius:4px; border:1px solid rgba(255,255,255,0.2); color:#868d2f;'>{protein}</div>",
-                                unsafe_allow_html=True,
-                            )
-                    with col2:
-                        st.write("**Motif Found:**")
-                        st.code(motif if motif_found else "Not found", language="text")
-                    with col3:
-                        st.write("**Motif Category:**")
-                        st.code(
-                            f"{cleavage['motif_category'] or 'Unknown'}",
-                            language="text",
-                        )
-                    pathogenicity = cleavage["pathogenicity"]
-                    if pathogenicity == "Undetermined":
-                        st.warning("Undetermined")
-                        st.write(
-                            "No known cleavage site motif was found in the expected region. "
-                            "The sequence may be incomplete or represent an unusual strain."
-                        )
-                    else:
-                        st.info(f"**{pathogenicity.capitalize()}**")
-                else:
-                    st.warning(
-                        "Could not analyze cleavage site. Sequence may be incomplete."
-                    )
-
-            cadre_1, cadre_2, cadre_3 = st.tabs(
-                ["Main Reading Frame", "Reading Frame +1", "Reading Frame -1"]
-            )
-            with cadre_1:
-                display_reading_frame(results["cleavage_main"])
-            with cadre_2:
-                display_reading_frame(results["cleavage_plus_one"])
-            with cadre_3:
-                display_reading_frame(results["cleavage_minus_one"])
+            display_reading_frames(results)
 
             st.caption(
                 "Pathogenicity prediction is based on cleavage site motif matching and should be "
@@ -880,50 +923,11 @@ def render(path, config=None):
             st.divider()
             st.subheader("Input Sequences Comparison Matrix")
 
-            seq_headers_short = list(all_sequences.keys())
-            seq_headers_full = list(all_sequences.keys())
-            matrix = []
-
-            for seq1 in all_sequences.values():
-                row = []
-                for seq2 in all_sequences.values():
-                    row.append(SequenceSimilarity.pairwise_similarity(seq1, seq2))
-                matrix.append(row)
-
-            hover_text = [
-                [
-                    f"{seq_headers_full[i]}<br>{seq_headers_full[j]}<br>Similarity: {matrix[i][j]:.1f}%"
-                    for j in range(len(seq_headers_full))
-                ]
-                for i in range(len(seq_headers_full))
-            ]
-
-            fig_matrix = go.Figure(
-                data=go.Heatmap(
-                    z=matrix,
-                    x=[h[:10] for h in seq_headers_short],
-                    y=[h[:10] for h in seq_headers_short],
-                    colorscale="RdYlGn_r",
-                    zmid=85,
-                    text=[[f"{val:.2f}%" for val in row] for row in matrix],
-                    texttemplate="%{text}",
-                    textfont={"size": 10},
-                    colorbar={"title": "Similarity %"},
-                    hovertext=hover_text,
-                    hovertemplate="%{hovertext}<extra></extra>",
-                )
-            )
-            fig_matrix.update_layout(
-                height=500,
-                width=600,
-                plot_bgcolor="#060d14",
-                paper_bgcolor="#060d14",
-                margin={"t": 40, "l": 50, "r": 50, "b": 50},
+            fig_matrix = similarity_matrix_figure(
+                list(all_sequences.keys()), list(all_sequences.values())
             )
             st.plotly_chart(fig_matrix, width="content")
-            if st.button("Save matrix (PNG)"):
-                path = _save_matrix_png(fig_matrix, "matrix")
-                st.success(f"Saved to: {path}")
+            matrix_download_button(fig_matrix, "matrix")
             st.session_state["report_matrix_fig"] = fig_matrix
 
         st.divider()
@@ -932,19 +936,22 @@ def render(path, config=None):
         export_rows = []  # Tableau de fin
         for results in all_results:
             matches = results["genotype_matches"]
-            frames = [
-                (results["cleavage_main"], "Main"),
-                (results["cleavage_plus_one"], "+1"),
-                (results["cleavage_minus_one"], "-1"),
+            # Le verdict vient UNIQUEMENT du cadre principal : un motif trouvé dans un
+            # cadre décalé est un indice de décalage de lecture, pas une pathogénicité.
+            # Les cadres décalés restent consultables dans les onglets ci-dessus.
+            main_cleavage = results["cleavage_main"]
+            has_call = main_cleavage["pathogenicity"] not in (
+                "Undetermined",
+                "Not configured",
+            )
+            shifted_hits = [
+                label
+                for cleavage, label in (
+                    (results["cleavage_plus_one"], "+1"),
+                    (results["cleavage_minus_one"], "-1"),
+                )
+                if cleavage["pathogenicity"] not in ("Undetermined", "Not configured")
             ]
-            best_cleavage = None
-            best_frame_label = "N/A"
-
-            for cleavage, label in frames:
-                if cleavage["pathogenicity"] != "Undetermined":
-                    best_cleavage = cleavage
-                    best_frame_label = label
-                    break
 
             top = unpack_top_match(matches[0]) if matches else None
             export_rows.append(
@@ -955,16 +962,18 @@ def render(path, config=None):
                     "Ref Seq": top["sample_count"] if top else "N/A",
                     "Avg Match Score (%)": top["avg_similarity"] if top else "N/A",
                     "Best Match Score (%)": top["best_score"] if top else "N/A",
-                    "Pathogenicity": best_cleavage["pathogenicity"]
-                    if best_cleavage
-                    else "Undetermined",
-                    "Cleavage Motif": best_cleavage["motif_type"]
-                    if best_cleavage
+                    "Coverage (%)": round(results["coverage"] * 100, 1),
+                    "Status": STATUS_LABEL.get(
+                        results["assignment_status"], results["assignment_status"]
+                    ),
+                    "Pathogenicity": main_cleavage["pathogenicity"],
+                    "Cleavage Motif": main_cleavage["motif_type"]
+                    if has_call
                     else "N/A",
-                    "Motif Category": best_cleavage["motif_category"]
-                    if best_cleavage
+                    "Motif Category": main_cleavage["motif_category"]
+                    if has_call
                     else "N/A",
-                    "Reading Frame": best_frame_label,
+                    "Shifted Frames": ", ".join(shifted_hits) if shifted_hits else "-",
                 }
             )
 

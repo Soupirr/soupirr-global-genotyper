@@ -1,8 +1,14 @@
-"""Shared paths, palette and CSS."""
+"""Shared paths, palette, CSS and chart theming."""
 
 import os
+import sys
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Racine des ressources livrées avec l'application. Sous PyInstaller, les données
+# sont extraites dans sys._MEIPASS : sans ça, l'app figée cherchait ses FASTA à
+# côté de l'exécutable et ne trouvait rien.
+_ROOT = getattr(sys, "_MEIPASS", None) or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))
+)
 
 DATA_FOLDER = os.path.join(_ROOT, "data")
 SEQ_FOLDER = os.path.join(DATA_FOLDER, "sequences")
@@ -10,7 +16,8 @@ LOCATION_FOLDER = os.path.join(DATA_FOLDER, "locations")
 HOSTS_FOLDER = os.path.join(DATA_FOLDER, "hosts")
 MISC_FOLDER = os.path.join(_ROOT, "misc")
 TOOLS_FOLDER = os.path.join(_ROOT, "tools")
-VALIDATION_FOLDER = os.path.join(DATA_FOLDER, "validation")
+ICON_PATH = os.path.join(MISC_FOLDER, "icon.png")
+NOTIFICATION_SOUND = os.path.join(MISC_FOLDER, "notification.wav")
 
 # palette importé depuis ColorBrewer (Spectral 11 + Set1/Dark2 extensions)
 PALETTE = [
@@ -126,4 +133,66 @@ def get_custom_css(theme: str = "Dark") -> str:
     return f"<style>{_CSS_COMMON}{theme_css}</style>"
 
 
-CUSTOM_CSS = get_custom_css("Dark")
+# ============================================================================
+# Thème
+# ============================================================================
+
+# Fichiers de configuration Streamlit, par ordre de priorité décroissante :
+# celui du projet l'emporte sur celui de l'utilisateur.
+PROJECT_THEME_CONFIG = os.path.join(_ROOT, ".streamlit", "config.toml")
+USER_THEME_CONFIG = os.path.join(os.path.expanduser("~"), ".streamlit", "config.toml")
+
+# Couleurs des graphiques. Les figures Plotly ne suivent PAS le thème Streamlit :
+# elles étaient codées en dur en sombre, ce qui donnait des rectangles noirs et du
+# texte blanc illisible dès que l'utilisateur passait en thème clair.
+_CHART_DARK = {
+    "paper": "rgba(0,0,0,0)",
+    "plot": "#060d14",
+    "text": "#b8d4e8",
+    "title": "#ffffff",
+    "border": "rgba(255,255,255,0.3)",
+    "branch": "rgba(150,150,150,0.3)",
+    "tip": "#ffffff",
+    "query": "#2ECC71",
+    "hover_bg": "#0c1a24",
+}
+
+_CHART_LIGHT = {
+    "paper": "rgba(0,0,0,0)",
+    "plot": "#ffffff",
+    "text": "#1a2e3d",
+    "title": "#13222e",
+    "border": "rgba(26,46,61,0.25)",
+    "branch": "rgba(60,80,95,0.45)",
+    "tip": "#13222e",
+    "query": "#0f8a5f",
+    "hover_bg": "#eef4f9",
+}
+
+
+def _theme_from_file(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
+    except OSError:
+        return None
+    if 'base = "light"' in content:
+        return "Light"
+    if 'base = "dark"' in content:
+        return "Dark"
+    return None
+
+
+def current_theme() -> str:
+    """Thème actif : configuration du projet, sinon celle de l'utilisateur."""
+    for path in (PROJECT_THEME_CONFIG, USER_THEME_CONFIG):
+        theme = _theme_from_file(path)
+        if theme:
+            return theme
+    return "Dark"
+
+
+def chart_theme(theme: str | None = None) -> dict:
+    """Couleurs à appliquer aux figures Plotly pour le thème demandé."""
+    name = theme or current_theme()
+    return dict(_CHART_LIGHT if name == "Light" else _CHART_DARK)
