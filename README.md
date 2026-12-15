@@ -43,9 +43,6 @@ for the phylogenetic trees, the rest of the application works without them:
 # Debian / Ubuntu
 sudo apt install python3 python3-pip mafft fasttree iqtree
 
-# Arch (AUR: none of the three is in the official repositories)
-yay -S mafft fasttree iqtree-bin
-
 # any system, with conda
 conda install -c bioconda mafft fasttree iqtree
 ```
