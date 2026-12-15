@@ -1278,7 +1278,7 @@ def clean_sequence(seq):
 # le format Newick réserve ( ) , : ; ' . Les en-têtes livrés contiennent des
 # espaces : les feuilles de l'arbre perdaient alors le génotype, donc aussi leur
 # couleur (toutes grises). On remplace ces caractères avant d'écrire le FASTA.
-_TREE_NAME_RE = re.compile(r"[\s(),:;'\"\[\]]+")
+_TREE_NAME_RE = re.compile(r"[^A-Za-z0-9|/._-]+")
 
 
 def tree_safe_name(header: str) -> str:
